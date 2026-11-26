@@ -1,6 +1,6 @@
 //! 与格式无关的动画数据：按骨骼名组织的轨道 + 采样。
 //!
-//! 具体文件格式（VMD 等）的字节解析放在对应的资源 crate 里，
+//! 具体文件格式的字节解析放在对应的资源 crate 里，
 //! 内核只消费这里的 `AnimationClip`，因此换动作格式不需要改渲染层。
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ pub struct BezierCurve {
 
 impl Default for BezierCurve {
     fn default() -> Self {
-        // MMD 默认插值 20,20,107,107（归一化后）。
+        // 默认取骨骼动画常见的 20,20,107,107（归一化后）。
         Self {
             x1: 20.0 / 127.0,
             y1: 20.0 / 127.0,
@@ -66,7 +66,7 @@ impl BezierCurve {
     }
 }
 
-/// 一个骨骼关键帧的四通道插值曲线，对应 VMD 的 64 字节。
+/// 一个骨骼关键帧的四通道插值曲线（每通道一段三次贝塞尔）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BoneInterpolation {
     pub x: BezierCurve,
@@ -142,7 +142,7 @@ fn sample_track(track: &[BoneKeyframe], frame: f32) -> BoneKeyframe {
         let end = b.frame as f32;
         if frame >= start && frame <= end {
             let t = ((frame - start) / (end - start).max(f32::EPSILON)).clamp(0.0, 1.0);
-            // VMD 的插值曲线属于目的关键帧，即描述 a -> b 这一段。
+            // 插值曲线属于目的关键帧，即描述 a -> b 这一段。
             let x = b.interpolation.x.ease(t);
             let y = b.interpolation.y.ease(t);
             let z = b.interpolation.z.ease(t);

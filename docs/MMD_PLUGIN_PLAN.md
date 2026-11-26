@@ -69,14 +69,13 @@ pub struct ShadingRegistry { /* name -> Box<dyn ShadingBackend> */ }
 
 > S3/S4/S5 有顺序耦合：toon 一旦移出内核，内核就渲染不了 toon，必须同一刀把着色后端注册表一起落下。因此执行时重排为三刀：**着色扩展点落内核 → toon 整体下沉 mmd → 收尾**。
 
-| 切片 | 内容 | 验收 |
-| --- | --- | --- |
-| S1 | 内核加 `ModelImporter`+`ImportRegistry`；OBJ/glTF 先注册成内置导入器当验收对象；`app-desktop` 删 `.pmx` 特判；mmd 提供 `PmxImporter` | 黄金图零 diff；内核不认 `.pmx` |
-| S2 | pass 计划由材质声明汇总成的 `PassSet` 驱动（`plan_passes` 纯函数、可单测）；`renderer.rs` 不再传 `has_outline` 布尔 | 描边仍是通用 pass；阿哈 PMX 逐像素 diff=0 |
-| S3 | `ShadingData` enum→trait；`ShadingBackend`+`ShadingRegistry`；内核加 `UnlitBackend`+unlit.wgsl；`MaterialUniform` 上移 model.rs；toon 后端/wgsl/参数暂留内核，app 显式注册 | 黄金图零 diff；阿哈 PMX 逐像素 diff=0 |
-| S4 | `ToonParams`/`RampSlot`/`SphereMap`/`SphereMode` + `ToonBackend`/toon.wgsl + `BUILTIN_TOON`/`MMD_TOON_DIR`/ramp 检测与加载管线 整体下沉 mmd；PMX importer 注册 toon 后端 | 内核 `model.rs`/`texture.rs` 无 toon/ramp/sphere 字样 |
-| S5 | 收尾：删 `MMD_DEFAULT_LIGHT`（改 `set_light`）、删 `toon_texture_count`、清注释；README/ARCHITECTURE 对齐 | 三条判据 + grep 检查 |
-| S6 | 删 `MMD_DEFAULT_LIGHT`（改 `set_light`）、删 `toon_texture_count`、清注释；README/ARCHITECTURE 对齐 | 三条判据 + grep 检查 |
+| 切片 | 内容 | 验收 | 状态 |
+| --- | --- | --- | --- |
+| S1 | 内核加 `ModelImporter`+`ImportRegistry`；OBJ/glTF 先注册成内置导入器当验收对象；`app-desktop` 删 `.pmx` 特判；mmd 提供 `PmxImporter` | 黄金图零 diff；内核不认 `.pmx` | ✅ `9e177ac` |
+| S2 | pass 计划由材质声明汇总成的 `PassSet` 驱动（`plan_passes` 纯函数、可单测）；`renderer.rs` 不再传 `has_outline` 布尔 | 描边仍是通用 pass；阿哈 PMX 逐像素 diff=0 | ✅ `301c21b` |
+| S3 | `ShadingData` enum→trait；`ShadingBackend`+`ShadingRegistry`；内核加 `UnlitBackend`+unlit.wgsl；`MaterialUniform` 上移 model.rs；toon 后端/wgsl/参数暂留内核，app 显式注册 | 黄金图零 diff；阿哈 PMX 逐像素 diff=0 | ✅ 第一刀 `7af538f` |
+| S4 | `ToonParams`/`RampSlot`/`SphereMap`/`SphereMode` + `ToonBackend`/toon.wgsl + `BUILTIN_TOON`/`MMD_TOON_DIR`/ramp 检测与加载管线 整体下沉 mmd；PMX importer 注册 toon 后端 | 内核 `model.rs`/`texture.rs` 无 toon/ramp/sphere 字样 | ✅ 第二刀 `1bd15f4` |
+| S5/S6（第三刀收尾） | 删 `MMD_DEFAULT_LIGHT`（改 `set_light`）、删 `toon_texture_count`、清注释；README/ARCHITECTURE 对齐 | 三条判据 + grep 检查 | ✅ 本刀 |
 
 ## 五、验收标准
 

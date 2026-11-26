@@ -1,8 +1,8 @@
 //! 模型格式导入器与注册表。
 //!
 //! 内核只定义 [ModelImporter] 这个扩展点并按扩展名分发，不硬编码任何具体
-//! 格式。OBJ / glTF 是内核自带的最朴素的通用格式；MMD 的 PMX 等格式由各自的
-//! 插件 crate 实现 [ModelImporter] 后注册进来，内核不认识 `.pmx`。
+//! 格式。OBJ / glTF 是内核自带的最朴素的通用格式；MMD 等外部格式由各自的
+//! 插件 crate 实现 [ModelImporter] 后注册进来，内核不认识这些格式的具体后缀。
 
 use std::path::Path;
 

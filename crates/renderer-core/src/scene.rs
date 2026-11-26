@@ -23,7 +23,7 @@ use crate::{
     skinning::{compute_bone_matrices, Pose},
 };
 
-/// 传给 shader 的全局 uniform（208 B），与 `shaders/toon.wgsl` 的布局一一对应。
+/// 传给 shader 的全局 uniform（208 B），与各着色后端的 uniform 布局一一对应。
 ///
 /// `mvp` 与 `model` 是每对象量，其余三项全帧共享；两者放在同一个 buffer 里，
 /// 是因为第一版多实例先按对象各建一份 uniform，等对象数上来再拆成
@@ -34,7 +34,7 @@ struct Uniforms {
     mvp: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
     camera_position: [f32; 4],
-    /// 只有 toon.wgsl 读取（sphere map 需要在相机空间算反射）。
+    /// 只有做环境反射的着色后端读取（球面贴图需要在相机空间算反射）。
     view_rotation: [[f32; 4]; 4],
     /// 方向光颜色 × 强度；rgb 参与漫反射，a 预留。
     light: [f32; 4],

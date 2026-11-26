@@ -22,12 +22,6 @@ use crate::{
     skinning::Pose,
 };
 
-/// MMD 原生方向光的默认强度：diffuse 先乘它，再与 ambient 相加。
-///
-/// 不做这一项时 `diffuse(1.0) + ambient(0.5)` 会超过 1，亮面被 clamp 削平，
-/// toon 阴影也失去可见度。
-const MMD_DEFAULT_LIGHT: f32 = 0.6;
-
 /// 时间戳查询需要的缓冲区：一个接时间戳解析结果，一个给 CPU 映射读回。
 ///
 /// 两者必须分开——`MAP_READ` 不能和 `COPY_DST` 混在同一个 buffer 上。
@@ -74,6 +68,8 @@ pub struct Renderer {
     material_layout: wgpu::BindGroupLayout,
     /// 着色后端注册表：决定有哪些 surface 管线与材质绑定。
     shading: ShadingRegistry,
+    /// 全帧共享的方向光颜色 × 强度（rgb），a 预留；资源层按自己的约定显式设置。
+    light: [f32; 4],
     /// 场景里的网格资源；实例按下标引用，同模多实例只上传一次几何。
     meshes: Vec<GpuMesh>,
     /// 场景里的实例；不透明分组按这个顺序画，透明分组另按距离排序。
@@ -478,6 +474,7 @@ impl Renderer {
             object_layout,
             material_layout,
             shading,
+            light: [1.0, 1.0, 1.0, 1.0],
             meshes: vec![first_mesh],
             instances: vec![first_instance],
             sampler,
@@ -564,6 +561,14 @@ impl Renderer {
 
     pub fn instance_count(&self) -> usize {
         self.instances.len()
+    }
+
+    /// 设置全帧共享的方向光（rgb × 强度，a 预留）；下一帧生效。
+    ///
+    /// 内核默认是中性白光；资源层按自己的光照约定调用，例如 MMD 用
+    /// `[0.6, 0.6, 0.6, 1.0]` 压暗 diffuse 以免亮面被 clamp。
+    pub fn set_light(&mut self, light: [f32; 4]) {
+        self.light = light;
     }
 
     /// 改一个实例的变换；下一帧生效。
@@ -704,7 +709,7 @@ impl Renderer {
         let frame = FrameUniforms {
             camera_position: [eye.x, eye.y, eye.z, 1.0],
             view_rotation: Mat4::from_mat3(Mat3::from_mat4(self.camera.view())).to_cols_array_2d(),
-            light: [MMD_DEFAULT_LIGHT, MMD_DEFAULT_LIGHT, MMD_DEFAULT_LIGHT, 1.0],
+            light: self.light,
         };
 
         let queue = self.gpu.queue();

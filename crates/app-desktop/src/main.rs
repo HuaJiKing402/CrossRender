@@ -148,6 +148,9 @@ impl ApplicationHandler for App {
             }
         };
 
+        // MMD 的方向光约定：diffuse 先乘 0.6 再与 ambient 相加，避免亮面被 clamp。
+        renderer.set_light([0.6, 0.6, 0.6, 1.0]);
+
         if let Some(path) = &self.vmd_path {
             let bytes = match std::fs::read(path) {
                 Ok(bytes) => bytes,

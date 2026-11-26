@@ -3,6 +3,7 @@ struct Uniforms {
     model: mat4x4<f32>,
     camera_position: vec4<f32>,
     view_rotation: mat4x4<f32>,
+    // 与其它着色后端共用的 uniform 布局；unlit 不读取光照。
     light: vec4<f32>,
 };
 
@@ -90,7 +91,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (alpha < material.params.w) {
         discard;
     }
-    // 无光照：贴图 × 顶点色 × 材质漫反射 × 方向光强度，不压明暗。
-    let color = input.color * texel.rgb * (material.diffuse.rgb * uniforms.light.rgb);
+    // 无光照：贴图 × 顶点色 × 材质漫反射，不参与光照计算。
+    let color = input.color * texel.rgb * material.diffuse.rgb;
     return vec4<f32>(color, alpha);
 }

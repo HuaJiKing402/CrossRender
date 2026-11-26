@@ -6,7 +6,7 @@
 //!
 //! 深度依赖是这套顺序的硬约束：
 //! - 有描边时，prepass 先用 `Less` 写深度（不写颜色），描边壳才能靠它做遮挡，
-//!   之后的 toon pass 只测不写（`LessEqual`）。
+//!   之后的表面 pass 只测不写（`LessEqual`）。
 //! - 没有描边时不需要 prepass，`opaque` pass 自己写深度（`Less`），
 //!   省掉一整遍全量顶点蒙皮。
 //!
