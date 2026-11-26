@@ -8,9 +8,7 @@ use std::{any::Any, collections::HashMap, path::Path};
 
 use wgpu::{util::DeviceExt, BindGroup, BindGroupLayout, Device, Queue, Sampler, TextureView};
 
-use crate::model::{
-    texture::TextureTable, MaterialProfile, MaterialUniform, SphereMode, ToonParams,
-};
+use crate::model::{texture::TextureTable, MaterialProfile, MaterialUniform};
 
 /// 材质携带的着色参数。
 ///
@@ -148,84 +146,6 @@ impl ShadingBackend for UnlitBackend {
             diffuse_sampler,
             textures.white_view(),
             textures.white_view(),
-            shading_sampler,
-        )
-    }
-}
-
-/// 卡通着色后端：后续迁到 mmd crate，这里只是暂存。
-pub struct ToonBackend;
-
-impl ShadingBackend for ToonBackend {
-    fn name(&self) -> &'static str {
-        "toon"
-    }
-
-    fn shader(&self) -> &'static str {
-        include_str!("shaders/toon.wgsl")
-    }
-
-    fn material_bind_group(
-        &self,
-        device: &Device,
-        _queue: &Queue,
-        layout: &BindGroupLayout,
-        material: &MaterialProfile,
-        shading: &dyn ShadingData,
-        textures: &TextureTable,
-        diffuse_sampler: &Sampler,
-        shading_sampler: &Sampler,
-        _base_dir: &Path,
-        transparent: bool,
-    ) -> BindGroup {
-        let toon = shading
-            .as_any()
-            .downcast_ref::<ToonParams>()
-            .expect("shading backend/data mismatch");
-        let mut uniform = common_material_uniform(material, transparent);
-        uniform.ambient = [
-            material.ambient[0],
-            material.ambient[1],
-            material.ambient[2],
-            0.0,
-        ];
-        uniform.specular = [
-            material.specular[0],
-            material.specular[1],
-            material.specular[2],
-            material.specular_strength,
-        ];
-        let diffuse_view = material
-            .texture_index
-            .and_then(|index| textures.diffuse_slot(index))
-            .map(|slot| &slot.view)
-            .unwrap_or_else(|| textures.white_view());
-
-        let mut ramp_view = textures.white_view().clone();
-        let mut sphere_view = textures.white_view().clone();
-        if let Some(slot) = toon.ramp.and_then(|ramp| textures.ramp_slot(ramp)) {
-            ramp_view = slot.view.clone();
-            uniform.ambient[3] = slot.toon.code();
-        }
-        if let Some(sphere) = toon.sphere {
-            if let Some(slot) = textures.diffuse_slot(sphere.index) {
-                sphere_view = slot.view.clone();
-                uniform.params[1] = match sphere.mode {
-                    SphereMode::Multiply => 1.0,
-                    SphereMode::Add => 2.0,
-                };
-                uniform.params[2] = 1.0;
-            }
-        }
-
-        build_material_bind_group(
-            device,
-            layout,
-            &uniform,
-            diffuse_view,
-            diffuse_sampler,
-            &ramp_view,
-            &sphere_view,
             shading_sampler,
         )
     }

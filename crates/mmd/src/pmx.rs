@@ -1,9 +1,8 @@
 use anyhow::{bail, Context, Result};
 use renderer_core::import::ModelImporter;
-use renderer_core::model::{
-    texture::BUILTIN_RAMP_COUNT, Bone, MaterialGroup, MaterialProfile, Mesh, MeshVertex,
-    OutlineStyle, RampSlot, SphereMap, SphereMode, ToonParams,
-};
+use renderer_core::model::{Bone, MaterialGroup, MaterialProfile, Mesh, MeshVertex, OutlineStyle};
+
+use crate::toon::{RampSlot, SphereMap, SphereMode, ToonParams, BUILTIN_RAMP_COUNT};
 
 /// 把 PMX 的 toon / sphere 字段翻译成通用的卡通着色参数。
 ///

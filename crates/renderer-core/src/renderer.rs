@@ -1150,13 +1150,6 @@ impl Renderer {
             .sum()
     }
 
-    pub fn toon_texture_count(&self) -> usize {
-        self.meshes
-            .first()
-            .map(|mesh| mesh.textures().ramps().len())
-            .unwrap_or(0)
-    }
-
     /// 第一份资源的骨骼数；骨骼是每个资源一份的。
     pub fn bone_count(&self) -> usize {
         self.meshes.first().map(GpuMesh::bone_count).unwrap_or(0)

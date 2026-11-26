@@ -126,9 +126,9 @@ impl ApplicationHandler for App {
             .and_then(|path| Path::new(path).parent())
             .unwrap_or_else(|| Path::new(""))
             .to_path_buf();
-        // 内核只内置无光照后端；toon 后端目前还暂存在内核，MMD 插件化完成前先显式注册。
+        // 内核只内置无光照后端；toon 着色后端由 MMD 插件注册。
         let mut shading = ShadingRegistry::with_builtin();
-        shading.register(Box::new(renderer_core::shading::ToonBackend));
+        mmd::toon::register(&mut shading);
         let mut renderer = match pollster::block_on(Renderer::new_with_mesh_and_textures(
             instance,
             surface,

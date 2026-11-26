@@ -6,6 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 renderer-core = { path = "../renderer-core", default-features = false }
+wgpu.workspace = true
+image.workspace = true
 anyhow.workspace = true
 glam.workspace = true
 encoding_rs.workspace = true

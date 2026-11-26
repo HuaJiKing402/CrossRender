@@ -4,6 +4,7 @@
 //! 因此换模型格式只需要在这里加一个模块，内核的渲染与管线代码不动。
 
 pub mod pmx;
+pub mod toon;
 pub mod vmd;
 
 pub use pmx::{load_pmx, load_pmx_from_path, PmxImporter};

@@ -60,68 +60,6 @@ pub struct MaterialUniform {
     pub specular: [f32; 4],
 }
 
-/// 卡通着色参数。
-///
-/// 只说"用哪张 ramp、哪张环境球、怎么混合"，不说"这些索引是从模型的哪个字段
-/// 读出来的"——MMD 的 `toon_reference` 这类约定由装载方翻译成这里的字段。
-#[derive(Clone, Debug, Default)]
-pub struct ToonParams {
-    /// ramp 查找表；`None` 表示不压明暗（采样白色，乘上去等于不变）。
-    pub ramp: Option<RampSlot>,
-    /// 环境球贴图及其混合方式。
-    pub sphere: Option<SphereMap>,
-}
-
-/// ramp 贴图在贴图表里的位置。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RampSlot {
-    /// 模型自带贴图表里的第 n 张——有些模型直接拿漫反射图当 ramp。
-    Diffuse(usize),
-    /// 内置 ramp 表里的第 n 张。
-    Builtin(usize),
-}
-
-/// 环境球贴图。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SphereMap {
-    /// 模型自带贴图表里的索引。
-    pub index: usize,
-    pub mode: SphereMode,
-}
-
-/// 环境球混合方式。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SphereMode {
-    /// 与当前颜色相乘。
-    Multiply,
-    /// 加到当前颜色上。
-    Add,
-}
-
-impl SphereMode {
-    /// 传给 shader 的编码：1 乘算、2 加算（与 wgsl 里的分支一致）。
-    pub fn code(self) -> f32 {
-        match self {
-            SphereMode::Multiply => 1.0,
-            SphereMode::Add => 2.0,
-        }
-    }
-}
-
-impl ShadingData for ToonParams {
-    fn backend_name(&self) -> &'static str {
-        "toon"
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn clone_box(&self) -> Box<dyn ShadingData> {
-        Box::new(self.clone())
-    }
-}
-
 /// 通用材质：与模型格式无关的字段 + 一个着色模型扩展槽。
 #[derive(Debug)]
 pub struct MaterialProfile {

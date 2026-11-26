@@ -1,5 +1,5 @@
 use mmd::pmx::{load_pmx, toon_params};
-use renderer_core::model::{RampSlot, SphereMode};
+use mmd::toon::{RampSlot, SphereMode};
 
 #[test]
 fn parses_pmx_geometry_and_material_color() {
