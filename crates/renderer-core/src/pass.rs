@@ -9,6 +9,10 @@
 //!   之后的 toon pass 只测不写（`LessEqual`）。
 //! - 没有描边时不需要 prepass，`opaque` pass 自己写深度（`Less`），
 //!   省掉一整遍全量顶点蒙皮。
+//!
+//! pass 计划由 [`PassSet`] 决定，而不是把"有无描边"这个布尔写死在 `build` 里：
+//! `plan_passes` 是纯函数，把声明集合翻译成有序计划，可以单测；`build` 只负责
+//! 把计划里的每条管线 key 逐个 materialize 成真正可用的管线。
 
 use wgpu::{PipelineLayout, TextureFormat};
 
@@ -25,6 +29,32 @@ pub(crate) enum PassDraw {
     TransparentGroupsOrdered,
 }
 
+/// 一帧需要哪些 pass，由场景里的材质声明汇总而来。
+///
+/// 深度预通道不是独立声明项：只要任一材质要描边，就必须先写一遍深度，
+/// 所以它由 `outline` 推导。不透明 / 透明主体 pass 始终存在。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PassSet {
+    /// 不透明主体 pass。
+    pub opaque: bool,
+    /// 透明主体 pass（按远到近排序）。
+    pub transparent: bool,
+    /// 描边 pass（需要它时也隐含深度预通道）。
+    pub outline: bool,
+}
+
+impl PassSet {
+    /// 主体颜色 pass（不透明 + 透明）始终存在，外加可选描边；
+    /// 描边也隐含深度预通道。
+    pub fn scene(outline: bool) -> Self {
+        Self {
+            opaque: true,
+            transparent: true,
+            outline,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScenePass {
     pub label: &'static str,
@@ -39,7 +69,7 @@ pub(crate) struct ScenePasses {
 }
 
 impl ScenePasses {
-    /// 根据场景内容（是否有描边）构建 pass 计划，同时保证对应管线存在。
+    /// 根据场景需要的 pass 构建计划，同时保证对应管线存在。
     ///
     /// `samples` 是场景颜色目标的采样数：管线必须与附件一致，否则创建时就报错。
     pub fn build(
@@ -47,94 +77,132 @@ impl ScenePasses {
         device: &wgpu::Device,
         layout: &PipelineLayout,
         format: TextureFormat,
-        has_outline: bool,
+        required: PassSet,
         samples: u32,
     ) -> Self {
-        let mut passes = Vec::with_capacity(4);
+        let passes = plan_passes(required)
+            .into_iter()
+            .map(|pass| ScenePass {
+                label: pass.label,
+                pipeline: cache.ensure(device, layout, format, samples, pass.pipeline),
+                draw: pass.draw,
+            })
+            .collect();
+        Self { passes }
+    }
 
-        if has_outline {
-            passes.push(ScenePass {
-                label: "depth-prepass",
-                pipeline: cache.ensure(
-                    device,
-                    layout,
-                    format,
-                    samples,
-                    PipelineKey {
-                        shading: ShadingModel::Depth,
-                        blend: BlendMode::Opaque,
-                        depth: DepthMode::WriteLess,
-                        cull: CullMode::None,
-                        color_write: false,
-                    },
-                ),
-                draw: PassDraw::OpaqueGroups,
-            });
-            passes.push(ScenePass {
-                label: "outline",
-                pipeline: cache.ensure(
-                    device,
-                    layout,
-                    format,
-                    samples,
-                    PipelineKey {
-                        shading: ShadingModel::Outline,
-                        blend: BlendMode::Opaque,
-                        depth: DepthMode::TestLessEqual,
-                        cull: CullMode::Front,
-                        color_write: true,
-                    },
-                ),
-                draw: PassDraw::OutlineGroups,
-            });
-        }
+    /// 当前计划里有没有描边 pass（等价于有没有深度预通道）。
+    pub(crate) fn has_outline(&self) -> bool {
+        self.passes
+            .iter()
+            .any(|pass| pass.draw == PassDraw::OutlineGroups)
+    }
 
+    pub fn iter(&self) -> impl Iterator<Item = &ScenePass> {
+        self.passes.iter()
+    }
+}
+
+/// 由 [`PassSet`] 生成纯顺序计划。不碰 GPU，便于单测；`build` 只负责
+/// 把计划里的 key 逐个 materialize 成管线。
+fn plan_passes(required: PassSet) -> Vec<ScenePass> {
+    let mut passes = Vec::with_capacity(4);
+    let has_prepass = required.outline;
+
+    if required.outline {
+        passes.push(ScenePass {
+            label: "depth-prepass",
+            pipeline: PipelineKey {
+                shading: ShadingModel::Depth,
+                blend: BlendMode::Opaque,
+                depth: DepthMode::WriteLess,
+                cull: CullMode::None,
+                color_write: false,
+            },
+            draw: PassDraw::OpaqueGroups,
+        });
+        passes.push(ScenePass {
+            label: "outline",
+            pipeline: PipelineKey {
+                shading: ShadingModel::Outline,
+                blend: BlendMode::Opaque,
+                depth: DepthMode::TestLessEqual,
+                cull: CullMode::Front,
+                color_write: true,
+            },
+            draw: PassDraw::OutlineGroups,
+        });
+    }
+
+    if required.opaque {
         // 没有 prepass 时，opaque 必须自己写深度，否则不透明面之间没有遮挡。
-        let opaque_depth = if has_outline {
+        let depth = if has_prepass {
             DepthMode::TestLessEqual
         } else {
             DepthMode::WriteLess
         };
         passes.push(ScenePass {
             label: "opaque",
-            pipeline: cache.ensure(
-                device,
-                layout,
-                format,
-                samples,
-                PipelineKey {
-                    shading: ShadingModel::Toon,
-                    blend: BlendMode::Opaque,
-                    depth: opaque_depth,
-                    cull: CullMode::None,
-                    color_write: true,
-                },
-            ),
+            pipeline: PipelineKey {
+                shading: ShadingModel::Toon,
+                blend: BlendMode::Opaque,
+                depth,
+                cull: CullMode::None,
+                color_write: true,
+            },
             draw: PassDraw::OpaqueGroups,
         });
-
-        passes.push(ScenePass {
-            label: "transparent",
-            pipeline: cache.ensure(
-                device,
-                layout,
-                format,
-                samples,
-                PipelineKey {
-                    shading: ShadingModel::Toon,
-                    blend: BlendMode::AlphaBlend,
-                    depth: DepthMode::TestLessEqual,
-                    cull: CullMode::None,
-                    color_write: true,
-                },
-            ),
-            draw: PassDraw::TransparentGroupsOrdered,
-        });
-
-        Self { passes }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &ScenePass> {
-        self.passes.iter()
+    if required.transparent {
+        passes.push(ScenePass {
+            label: "transparent",
+            pipeline: PipelineKey {
+                shading: ShadingModel::Toon,
+                blend: BlendMode::AlphaBlend,
+                depth: DepthMode::TestLessEqual,
+                cull: CullMode::None,
+                color_write: true,
+            },
+            draw: PassDraw::TransparentGroupsOrdered,
+        });
+    }
+
+    passes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(passes: &[ScenePass]) -> Vec<&'static str> {
+        passes.iter().map(|pass| pass.label).collect()
+    }
+
+    #[test]
+    fn main_passes_only_when_no_outline() {
+        let passes = plan_passes(PassSet::scene(false));
+        assert_eq!(labels(&passes), ["opaque", "transparent"]);
+        // 没有预通道，不透明 pass 自己写深度。
+        assert_eq!(passes[0].pipeline.depth, DepthMode::WriteLess);
+    }
+
+    #[test]
+    fn outline_adds_prepass_and_switches_opaque_depth() {
+        let passes = plan_passes(PassSet::scene(true));
+        assert_eq!(
+            labels(&passes),
+            ["depth-prepass", "outline", "opaque", "transparent"]
+        );
+        // 预通道不写颜色。
+        assert!(!passes[0].pipeline.color_write);
+        // 深度已由预通道写好，不透明 pass 改为只测不写。
+        assert_eq!(passes[2].pipeline.depth, DepthMode::TestLessEqual);
+    }
+
+    #[test]
+    fn scene_constructor_flags_outline() {
+        assert!(!PassSet::scene(false).outline);
+        assert!(PassSet::scene(true).outline);
     }
 }

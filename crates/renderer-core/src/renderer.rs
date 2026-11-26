@@ -11,7 +11,7 @@ use crate::{
     gpu::GpuContext,
     model::Mesh,
     overlay::FpsOverlay,
-    pass::{PassDraw, ScenePasses},
+    pass::{PassDraw, PassSet, ScenePasses},
     pipeline::PipelineCache,
     renderer_helpers::{
         blit_bind_group_layout, create_blit_pipeline, create_depth_texture, create_resolve_target,
@@ -369,7 +369,7 @@ impl Renderer {
             &sampler,
             &ramp_sampler,
         )?;
-        let has_outline = first_mesh.has_outline();
+        let required = PassSet::scene(first_mesh.has_outline());
         let first_instance = Instance::new(&device, &object_layout, 0, &first_mesh, Mat4::IDENTITY);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -384,7 +384,7 @@ impl Renderer {
             &device,
             &pipeline_layout,
             format,
-            has_outline,
+            required,
             samples,
         );
 
@@ -560,12 +560,8 @@ impl Renderer {
 
     /// 有描边材质时必须存在深度预通道；场景内容变了就按新内容重建 pass 计划。
     fn ensure_scene_passes(&mut self) {
-        let has_outline = self.meshes.iter().any(GpuMesh::has_outline);
-        let expects_outline = self
-            .scene_passes
-            .iter()
-            .any(|pass| pass.label == "depth-prepass");
-        if has_outline == expects_outline {
+        let required = PassSet::scene(self.meshes.iter().any(GpuMesh::has_outline));
+        if self.scene_passes.has_outline() == required.outline {
             return;
         }
         self.scene_passes = ScenePasses::build(
@@ -573,7 +569,7 @@ impl Renderer {
             self.gpu.device(),
             &self.pipeline_layout,
             self.target.format,
-            has_outline,
+            required,
             self.target.samples,
         );
     }

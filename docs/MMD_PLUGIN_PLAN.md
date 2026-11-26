@@ -27,7 +27,7 @@
 | 扩展点 | 本轮 | 后置（M3+） |
 | --- | --- | --- |
 | ① 资源格式注册表 | ✅ S1 | — |
-| ② 资产 IR | ✅ 材质 pass 声明（S2） | MorphIR、可变骨骼通道、材质参数通道化 |
+| ② 资产 IR | — | MorphIR、可变骨骼通道、材质参数通道化、材质 extra_passes 列表 |
 | ③ 动画求值钩子 | — | 插值器注册、IK、physics |
 | ④ 蒙皮后端 | — | SDEF/QDEF |
 | ⑤ RenderGraph 注入点 | ✅ 最小版（pass 由材质声明、内核排序，S2/S5） | 全量 RenderGraph（依赖声明、资源屏障） |
@@ -62,7 +62,7 @@ pub trait ShadingBackend: Send + Sync {
 | 切片 | 内容 | 验收 |
 | --- | --- | --- |
 | S1 | 内核加 `ModelImporter`+`ImportRegistry`；OBJ/glTF 先注册成内置导入器当验收对象；`app-desktop` 删 `.pmx` 特判；mmd 提供 `PmxImporter` | 黄金图零 diff；内核不认 `.pmx` |
-| S2 | `MaterialProfile` 加材质声明的 `extra_passes`；`pass.rs` 由材质声明驱动而非写死 toon 三件套 | 描边仍是通用 pass |
+| S2 | pass 计划由材质声明汇总成的 `PassSet` 驱动（`plan_passes` 纯函数、可单测）；`renderer.rs` 不再传 `has_outline` 布尔 | 描边仍是通用 pass；阿哈 PMX 逐像素 diff=0 |
 | S3 | `ShadingData` enum→trait；`ToonParams`/`RampSlot`/`SphereMap`/`SphereMode` 移到 mmd | 纯类型移动，黄金图零 diff |
 | S4 | `BUILTIN_TOON`/`MMD_TOON_DIR`/ramp 检测与加载管线移到 mmd | 内核 `texture.rs` 无 toon 字样 |
 | S5 | `ShadingBackend`+`ShadingRegistry`；内核加 `UnlitBackend`+unlit.wgsl；`toon.wgsl` 进 mmd `ToonBackend`；PMX importer 注册 | 换着色=新 crate，内核零改 |
