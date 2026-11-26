@@ -14,7 +14,7 @@ mod apple {
         window::{Window, WindowId},
     };
 
-    use renderer_core::{backend, Renderer};
+    use renderer_core::{backend, Renderer, ShadingRegistry};
 
     struct App {
         window: Option<Arc<Window>>,
@@ -45,6 +45,7 @@ mod apple {
                 surface,
                 (size.width, size.height),
                 wgpu::Backends::METAL,
+                ShadingRegistry::with_builtin(),
             ))
             .expect("failed to create renderer");
             self.window = Some(window);

@@ -4,6 +4,8 @@ pub mod texture;
 
 pub use obj::load_obj;
 
+use crate::shading::{ShadingData, Unlit};
+
 /// 引擎统一顶点格式：位置、法线、颜色。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -44,16 +46,18 @@ impl Default for OutlineStyle {
     }
 }
 
-/// 着色模型及其参数。
+/// 传给 shader 的材质 uniform（与 group 1 的 binding 0 一一对应）。
 ///
-/// 内核按枚举分发到对应的管线与材质绑定；换着色模型只是在这里加一个分支，
-/// 不需要改 `renderer` / `material`。
-#[derive(Clone, Debug)]
-pub enum ShadingData {
-    /// 只算贴图 × diffuse 与环境/自发光，不压明暗。
-    Unlit,
-    /// 卡通着色：一张 ramp 查找表压明暗，可选一张环境球贴图。
-    Toon(ToonParams),
+/// 字段名是通用的：`ambient` / `specular` 是通用材质项，`params` 与 `ambient.w`
+/// 的后端专用位由着色后端填写，内核不解释它们的语义。
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MaterialUniform {
+    pub diffuse: [f32; 4],
+    pub edge_color: [f32; 4],
+    pub params: [f32; 4],
+    pub ambient: [f32; 4],
+    pub specular: [f32; 4],
 }
 
 /// 卡通着色参数。
@@ -104,8 +108,22 @@ impl SphereMode {
     }
 }
 
+impl ShadingData for ToonParams {
+    fn backend_name(&self) -> &'static str {
+        "toon"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn clone_box(&self) -> Box<dyn ShadingData> {
+        Box::new(self.clone())
+    }
+}
+
 /// 通用材质：与模型格式无关的字段 + 一个着色模型扩展槽。
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct MaterialProfile {
     pub name: String,
     pub diffuse: [f32; 4],
@@ -114,7 +132,23 @@ pub struct MaterialProfile {
     pub specular_strength: f32,
     pub texture_index: Option<usize>,
     pub outline: Option<OutlineStyle>,
-    pub shading: ShadingData,
+    /// 着色参数（trait object）；`None` 等价于无光照。
+    pub shading: Option<Box<dyn ShadingData>>,
+}
+
+impl Clone for MaterialProfile {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            diffuse: self.diffuse,
+            ambient: self.ambient,
+            specular: self.specular,
+            specular_strength: self.specular_strength,
+            texture_index: self.texture_index,
+            outline: self.outline.clone(),
+            shading: self.shading.as_ref().map(|shading| shading.clone_box()),
+        }
+    }
 }
 
 impl MaterialProfile {
@@ -128,7 +162,7 @@ impl MaterialProfile {
             specular_strength: 0.0,
             texture_index: None,
             outline: None,
-            shading: ShadingData::Unlit,
+            shading: Some(Box::new(Unlit)),
         }
     }
 }

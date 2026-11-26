@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use mmd::vmd;
-use renderer_core::{backend, import, model, Renderer};
+use renderer_core::{backend, import, model, Renderer, ShadingRegistry};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalPosition,
@@ -126,6 +126,9 @@ impl ApplicationHandler for App {
             .and_then(|path| Path::new(path).parent())
             .unwrap_or_else(|| Path::new(""))
             .to_path_buf();
+        // 内核只内置无光照后端；toon 后端目前还暂存在内核，MMD 插件化完成前先显式注册。
+        let mut shading = ShadingRegistry::with_builtin();
+        shading.register(Box::new(renderer_core::shading::ToonBackend));
         let mut renderer = match pollster::block_on(Renderer::new_with_mesh_and_textures(
             instance,
             surface,
@@ -133,6 +136,7 @@ impl ApplicationHandler for App {
             backend::BACKENDS,
             mesh,
             &texture_base_dir,
+            shading,
         )) {
             Ok(renderer) => renderer,
             Err(error) => {

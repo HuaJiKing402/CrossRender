@@ -17,15 +17,18 @@
 use wgpu::{PipelineLayout, TextureFormat};
 
 use crate::pipeline::{BlendMode, CullMode, DepthMode, PipelineCache, PipelineKey, ShadingModel};
+use crate::shading::ShadingRegistry;
 
 /// 一个 pass 负责画哪批分组。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PassDraw {
-    /// 不透明材质分组。
-    OpaqueGroups,
-    /// 有描边且整体不透明的分组。
+    /// 深度预通道：画不透明分组，固定 Depth 管线。
+    DepthPrepass,
+    /// 描边壳分组：固定 Outline 管线。
     OutlineGroups,
-    /// 按显式顺序绘制透明分组。
+    /// 不透明材质分组：按组挑 surface 管线。
+    OpaqueGroups,
+    /// 按显式顺序绘制透明分组：按组挑 surface 管线。
     TransparentGroupsOrdered,
 }
 
@@ -72,6 +75,7 @@ impl ScenePasses {
     /// 根据场景需要的 pass 构建计划，同时保证对应管线存在。
     ///
     /// `samples` 是场景颜色目标的采样数：管线必须与附件一致，否则创建时就报错。
+    /// surface 类 pass 的管线按后端名逐组选，这里为注册表里每个后端各确保一条。
     pub fn build(
         cache: &mut PipelineCache,
         device: &wgpu::Device,
@@ -79,13 +83,32 @@ impl ScenePasses {
         format: TextureFormat,
         required: PassSet,
         samples: u32,
+        registry: &ShadingRegistry,
     ) -> Self {
         let passes = plan_passes(required)
             .into_iter()
-            .map(|pass| ScenePass {
-                label: pass.label,
-                pipeline: cache.ensure(device, layout, format, samples, pass.pipeline),
-                draw: pass.draw,
+            .flat_map(|pass| match pass.draw {
+                PassDraw::DepthPrepass | PassDraw::OutlineGroups => vec![ScenePass {
+                    label: pass.label,
+                    pipeline: cache.ensure(device, layout, format, samples, pass.pipeline),
+                    draw: pass.draw,
+                }],
+                PassDraw::OpaqueGroups | PassDraw::TransparentGroupsOrdered => {
+                    // surface 类 pass 的 `pipeline` 只存 blend/depth/cull/color_write 模板，
+                    // shading 字段由绘制时按组替换；这里先把每个后端的对应管线都备好。
+                    for backend in registry.iter() {
+                        let key = PipelineKey {
+                            shading: ShadingModel::Surface(backend.name()),
+                            ..pass.pipeline
+                        };
+                        cache.ensure(device, layout, format, samples, key);
+                    }
+                    vec![ScenePass {
+                        label: pass.label,
+                        pipeline: pass.pipeline,
+                        draw: pass.draw,
+                    }]
+                }
             })
             .collect();
         Self { passes }
@@ -119,7 +142,7 @@ fn plan_passes(required: PassSet) -> Vec<ScenePass> {
                 cull: CullMode::None,
                 color_write: false,
             },
-            draw: PassDraw::OpaqueGroups,
+            draw: PassDraw::DepthPrepass,
         });
         passes.push(ScenePass {
             label: "outline",
@@ -144,7 +167,8 @@ fn plan_passes(required: PassSet) -> Vec<ScenePass> {
         passes.push(ScenePass {
             label: "opaque",
             pipeline: PipelineKey {
-                shading: ShadingModel::Toon,
+                // surface 类 pass 的 shading 字段只是占位，绘制时按材质后端替换。
+                shading: ShadingModel::Surface("unlit"),
                 blend: BlendMode::Opaque,
                 depth,
                 cull: CullMode::None,
@@ -158,7 +182,7 @@ fn plan_passes(required: PassSet) -> Vec<ScenePass> {
         passes.push(ScenePass {
             label: "transparent",
             pipeline: PipelineKey {
-                shading: ShadingModel::Toon,
+                shading: ShadingModel::Surface("unlit"),
                 blend: BlendMode::AlphaBlend,
                 depth: DepthMode::TestLessEqual,
                 cull: CullMode::None,

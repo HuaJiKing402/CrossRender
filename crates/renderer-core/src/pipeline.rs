@@ -7,14 +7,14 @@ use wgpu::{
 
 use crate::renderer_helpers::{depth_state, depth_state_with, vertex_layout};
 
-const TOON_SOURCE: &str = include_str!("shaders/toon.wgsl");
 const OUTLINE_SOURCE: &str = include_str!("shaders/outline.wgsl");
 const DEPTH_SOURCE: &str = include_str!("shaders/depth.wgsl");
 
-/// 着色器种类。新增一种风格（PBR、Unlit……）只需要加一个变体和一份 WGSL。
+/// 着色器种类。主体颜色由着色后端按名提供，内核只额外固定 outline / depth 两条管线。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ShadingModel {
-    Toon,
+    /// 主体颜色：按着色后端名挑 WGSL。
+    Surface(&'static str),
     Outline,
     Depth,
 }
@@ -22,7 +22,7 @@ pub(crate) enum ShadingModel {
 impl ShadingModel {
     fn label(self) -> &'static str {
         match self {
-            ShadingModel::Toon => "toon",
+            ShadingModel::Surface(name) => name,
             ShadingModel::Outline => "outline",
             ShadingModel::Depth => "depth",
         }
@@ -74,24 +74,29 @@ impl PipelineKey {
 
 /// 管线缓存：着色器模块在这里持有，管线按 key 惰性构建且只构建一次。
 pub(crate) struct PipelineCache {
-    toon: ShaderModule,
     outline: ShaderModule,
     depth: ShaderModule,
+    /// 主体着色模块按后端名索引，全部来自注册表。
+    surface_modules: HashMap<&'static str, ShaderModule>,
     entries: HashMap<PipelineKey, RenderPipeline>,
 }
 
 impl PipelineCache {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, registry: &crate::shading::ShadingRegistry) -> Self {
         let module = |label: &str, source: &'static str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
             })
         };
+        let surface_modules = registry
+            .iter()
+            .map(|backend| (backend.name(), module(backend.name(), backend.shader())))
+            .collect();
         Self {
-            toon: module("toon.wgsl", TOON_SOURCE),
             outline: module("outline.wgsl", OUTLINE_SOURCE),
             depth: module("depth.wgsl", DEPTH_SOURCE),
+            surface_modules,
             entries: HashMap::new(),
         }
     }
@@ -128,7 +133,10 @@ impl PipelineCache {
         key: PipelineKey,
     ) -> RenderPipeline {
         let module = match key.shading {
-            ShadingModel::Toon => &self.toon,
+            ShadingModel::Surface(name) => self
+                .surface_modules
+                .get(name)
+                .unwrap_or_else(|| panic!("surface shader module missing: {name}")),
             ShadingModel::Outline => &self.outline,
             ShadingModel::Depth => &self.depth,
         };

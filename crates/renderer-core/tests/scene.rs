@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Vec3};
-use renderer_core::{backend, capture::FrameImage, import, Renderer};
+use renderer_core::{backend, capture::FrameImage, import, Renderer, ShadingRegistry};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
@@ -30,6 +30,7 @@ fn headless(model_file: &str) -> Renderer {
         backend::BACKENDS,
         mesh,
         &models,
+        ShadingRegistry::with_builtin(),
     ))
     .unwrap_or_else(|error| panic!("failed to create the headless renderer: {error:#}"));
     renderer.orbit(ORBIT_YAW_PIXELS, ORBIT_PITCH_PIXELS);

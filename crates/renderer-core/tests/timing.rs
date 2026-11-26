@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use renderer_core::{backend, import, Renderer};
+use renderer_core::{backend, import, Renderer, ShadingRegistry};
 
 #[test]
 fn gpu_timing_is_optional_and_never_fake() {
@@ -19,6 +19,7 @@ fn gpu_timing_is_optional_and_never_fake() {
         backend::BACKENDS,
         mesh,
         &models,
+        ShadingRegistry::with_builtin(),
     ))
     .expect("headless renderer should initialize");
 

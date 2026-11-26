@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use renderer_core::import::ModelImporter;
 use renderer_core::model::{
     texture::BUILTIN_RAMP_COUNT, Bone, MaterialGroup, MaterialProfile, Mesh, MeshVertex,
-    OutlineStyle, RampSlot, ShadingData, SphereMap, SphereMode, ToonParams,
+    OutlineStyle, RampSlot, SphereMap, SphereMode, ToonParams,
 };
 
 /// 把 PMX 的 toon / sphere 字段翻译成通用的卡通着色参数。
@@ -340,12 +340,12 @@ pub fn load_pmx(bytes: &[u8], name: &str) -> Result<Mesh> {
                 color: edge_color,
                 scale: edge_scale,
             }),
-            shading: ShadingData::Toon(toon_params(
+            shading: Some(Box::new(toon_params(
                 toon_reference,
                 toon_index,
                 environment_index,
                 sphere_mode,
-            )),
+            ))),
         });
         groups.push(MaterialGroup {
             material_index,

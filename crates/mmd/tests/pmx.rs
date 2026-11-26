@@ -1,5 +1,5 @@
 use mmd::pmx::{load_pmx, toon_params};
-use renderer_core::model::{RampSlot, ShadingData, SphereMode};
+use renderer_core::model::{RampSlot, SphereMode};
 
 #[test]
 fn parses_pmx_geometry_and_material_color() {
@@ -14,8 +14,14 @@ fn parses_pmx_geometry_and_material_color() {
     assert_eq!(mesh.triangle_count(), 1);
     assert_eq!(mesh.indices, vec![0, 1, 2]);
     assert!(mesh.vertices[0].color[0] > 0.9);
-    // 材质的 toon 参数走通用的卡通着色扩展槽，不再是内核里的 MMD 专有结构。
-    assert!(matches!(mesh.materials[0].shading, ShadingData::Toon(_)));
+    // 材质的 toon 参数走通用的着色扩展槽，不再是内核里的 MMD 专有结构。
+    assert_eq!(
+        mesh.materials[0]
+            .shading
+            .as_ref()
+            .map(|shading| shading.backend_name()),
+        Some("toon")
+    );
 }
 
 #[test]

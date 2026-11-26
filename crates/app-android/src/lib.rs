@@ -4,7 +4,7 @@ use std::{ffi::c_void, ptr::NonNull, time::Duration};
 
 use android_activity::{AndroidApp, MainEvent, PollEvent};
 use raw_window_handle::{AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
-use renderer_core::{backend, Renderer};
+use renderer_core::{backend, Renderer, ShadingRegistry};
 
 #[no_mangle]
 pub extern "C" fn android_main(app: AndroidApp) {
@@ -46,6 +46,7 @@ pub extern "C" fn android_main(app: AndroidApp) {
                         surface,
                         (native.width() as u32, native.height() as u32),
                         wgpu::Backends::VULKAN,
+                        ShadingRegistry::with_builtin(),
                     ))
                     .expect("failed to create renderer"),
                 );

@@ -30,8 +30,8 @@
 | ② 资产 IR | — | MorphIR、可变骨骼通道、材质参数通道化、材质 extra_passes 列表 |
 | ③ 动画求值钩子 | — | 插值器注册、IK、physics |
 | ④ 蒙皮后端 | — | SDEF/QDEF |
-| ⑤ RenderGraph 注入点 | ✅ 最小版（pass 由材质声明、内核排序，S2/S5） | 全量 RenderGraph（依赖声明、资源屏障） |
-| ⑥ 材质 shader 模块 + 多 Pass | ✅ S5 | — |
+| ⑤ RenderGraph 注入点 | ✅ 最小版（pass 由材质声明、内核排序，S2/第一刀） | 全量 RenderGraph（依赖声明、资源屏障） |
+| ⑥ 材质 shader 模块 + 多 Pass | ✅ 第一刀 | — |
 
 ## 三、两个内核抽象
 
@@ -43,14 +43,22 @@ pub trait ModelImporter: Send + Sync {
     fn load(&self, path: &Path) -> Result<Mesh>;
 }
 
-// shading.rs —— 换着色模型不改内核（S5 落地）
+// shading.rs —— 换着色模型不改内核（第一刀落地）
+pub trait ShadingData: Debug + Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn as_any(&self) -> &dyn Any;
+    fn clone_box(&self) -> Box<dyn ShadingData>;
+}
+
 pub trait ShadingBackend: Send + Sync {
     fn name(&self) -> &'static str;
-    fn shader(&self) -> &'static str;                 // WGSL 源码
-    fn material_layout(&self, device: &Device) -> BindGroupLayout; // group 1
-    fn build_material(&self, device, queue, data: &dyn ShadingData, textures) -> MaterialState;
-    fn pass_hints(&self) -> PassHints;
+    fn shader(&self) -> &'static str;                 // 主体颜色 WGSL
+    // group 1 固定 6 槽（uniform/diffuse/sampler/extra0/extra1/shading sampler），
+    // 所有后端共用，避免 outline/depth 与后端自定布局打架。
+    fn material_bind_group(&self, /* device/queue/layout/material/shading/textures/采样器 */) -> BindGroup;
 }
+
+pub struct ShadingRegistry { /* name -> Box<dyn ShadingBackend> */ }
 ```
 
 **边界规则（Host Facade）**：插件 crate 只允许 import `renderer-core` 的 `pub` 项；`material`/`scene`/`pipeline`/`pass` 保持 `pub(crate)`，只有 trait 是 `pub`，由编译器守住。
@@ -59,13 +67,15 @@ pub trait ShadingBackend: Send + Sync {
 
 每刀独立提交、可回滚。固定流程：`cargo check` → `fmt` → `clippy -D warnings` → `cargo test --workspace`，关键刀加阿哈 PMX 截图逐像素 diff = 0。
 
+> S3/S4/S5 有顺序耦合：toon 一旦移出内核，内核就渲染不了 toon，必须同一刀把着色后端注册表一起落下。因此执行时重排为三刀：**着色扩展点落内核 → toon 整体下沉 mmd → 收尾**。
+
 | 切片 | 内容 | 验收 |
 | --- | --- | --- |
 | S1 | 内核加 `ModelImporter`+`ImportRegistry`；OBJ/glTF 先注册成内置导入器当验收对象；`app-desktop` 删 `.pmx` 特判；mmd 提供 `PmxImporter` | 黄金图零 diff；内核不认 `.pmx` |
 | S2 | pass 计划由材质声明汇总成的 `PassSet` 驱动（`plan_passes` 纯函数、可单测）；`renderer.rs` 不再传 `has_outline` 布尔 | 描边仍是通用 pass；阿哈 PMX 逐像素 diff=0 |
-| S3 | `ShadingData` enum→trait；`ToonParams`/`RampSlot`/`SphereMap`/`SphereMode` 移到 mmd | 纯类型移动，黄金图零 diff |
-| S4 | `BUILTIN_TOON`/`MMD_TOON_DIR`/ramp 检测与加载管线移到 mmd | 内核 `texture.rs` 无 toon 字样 |
-| S5 | `ShadingBackend`+`ShadingRegistry`；内核加 `UnlitBackend`+unlit.wgsl；`toon.wgsl` 进 mmd `ToonBackend`；PMX importer 注册 | 换着色=新 crate，内核零改 |
+| S3 | `ShadingData` enum→trait；`ShadingBackend`+`ShadingRegistry`；内核加 `UnlitBackend`+unlit.wgsl；`MaterialUniform` 上移 model.rs；toon 后端/wgsl/参数暂留内核，app 显式注册 | 黄金图零 diff；阿哈 PMX 逐像素 diff=0 |
+| S4 | `ToonParams`/`RampSlot`/`SphereMap`/`SphereMode` + `ToonBackend`/toon.wgsl + `BUILTIN_TOON`/`MMD_TOON_DIR`/ramp 检测与加载管线 整体下沉 mmd；PMX importer 注册 toon 后端 | 内核 `model.rs`/`texture.rs` 无 toon/ramp/sphere 字样 |
+| S5 | 收尾：删 `MMD_DEFAULT_LIGHT`（改 `set_light`）、删 `toon_texture_count`、清注释；README/ARCHITECTURE 对齐 | 三条判据 + grep 检查 |
 | S6 | 删 `MMD_DEFAULT_LIGHT`（改 `set_light`）、删 `toon_texture_count`、清注释；README/ARCHITECTURE 对齐 | 三条判据 + grep 检查 |
 
 ## 五、验收标准

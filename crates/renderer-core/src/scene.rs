@@ -19,6 +19,7 @@ use crate::{
     material::create_material_state,
     model::{texture::TextureTable, Bone, MaterialGroup, Mesh},
     renderer_helpers::group_centers,
+    shading::ShadingRegistry,
     skinning::{compute_bone_matrices, Pose},
 };
 
@@ -68,11 +69,14 @@ pub(crate) struct GpuMesh {
     material_bind_groups: Vec<wgpu::BindGroup>,
     material_transparent: Vec<bool>,
     material_outline: Vec<bool>,
+    /// 每个材质用的着色后端名，供绘制时按组挑管线。
+    material_backend: Vec<&'static str>,
     /// 这份资源用到的全部贴图；同模多实例共享这一份。
     textures: TextureTable,
 }
 
 impl GpuMesh {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -80,7 +84,8 @@ impl GpuMesh {
         texture_base_dir: &Path,
         material_layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
-        ramp_sampler: &wgpu::Sampler,
+        shading_sampler: &wgpu::Sampler,
+        shading: &ShadingRegistry,
     ) -> Result<Self> {
         if !mesh.indices.len().is_multiple_of(3) {
             bail!("mesh index count must be a multiple of 3");
@@ -92,11 +97,14 @@ impl GpuMesh {
         let textures = TextureTable::load(device, queue, texture_base_dir, &mesh.texture_paths)?;
         let material_state = create_material_state(
             device,
+            queue,
             material_layout,
             sampler,
-            ramp_sampler,
+            shading_sampler,
             &textures,
             &mesh.materials,
+            texture_base_dir,
+            shading,
         );
         let group_centers = group_centers(&mesh.vertices, &mesh.indices, &mesh.groups);
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -121,6 +129,7 @@ impl GpuMesh {
             material_bind_groups: material_state.bind_groups,
             material_transparent: material_state.transparent,
             material_outline: material_state.outline,
+            material_backend: material_state.backend,
             textures,
         })
     }
@@ -155,47 +164,40 @@ impl GpuMesh {
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     }
 
-    /// 绘制所有不透明材质分组。
-    pub(crate) fn draw_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for group in &self.groups {
-            if self.skip_group(group) || self.is_transparent(group) {
-                continue;
-            }
-            self.draw_group(pass, group);
-        }
+    /// 不透明分组（含组下标与组信息）。
+    pub(crate) fn opaque_groups(&self) -> impl Iterator<Item = (usize, &MaterialGroup)> {
+        self.groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| !self.skip_group(group) && !self.is_transparent(group))
     }
 
-    /// 只绘制启用了描边、且整体不透明的材质分组。
+    /// 需要画描边壳的分组：有描边且整体不透明。
     ///
     /// 半透明材质如果也画描边，会在本体后面多出一层实色壳，看起来像脏边。
-    pub(crate) fn draw_outline(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for group in &self.groups {
-            if self.skip_group(group) || self.is_transparent(group) {
-                continue;
-            }
-            if !self
-                .material_outline
-                .get(group.material_index)
-                .copied()
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            self.draw_group(pass, group);
-        }
+    pub(crate) fn outline_groups(&self) -> impl Iterator<Item = (usize, &MaterialGroup)> {
+        self.groups.iter().enumerate().filter(|(_, group)| {
+            !self.skip_group(group)
+                && !self.is_transparent(group)
+                && self
+                    .material_outline
+                    .get(group.material_index)
+                    .copied()
+                    .unwrap_or(false)
+        })
     }
 
-    /// 按给定顺序绘制透明材质分组；顺序由调用方跨实例统一排序。
-    pub(crate) fn draw_transparent(&self, pass: &mut wgpu::RenderPass<'_>, order: &[usize]) {
-        for &index in order {
-            let Some(group) = self.groups.get(index) else {
-                continue;
-            };
-            if self.skip_group(group) {
-                continue;
-            }
-            self.draw_group(pass, group);
-        }
+    /// 某个材质组用的着色后端名。
+    pub(crate) fn material_backend(&self, material_index: usize) -> &'static str {
+        self.material_backend
+            .get(material_index)
+            .copied()
+            .unwrap_or("unlit")
+    }
+
+    /// 按组下标取分组。
+    pub(crate) fn group(&self, index: usize) -> Option<&MaterialGroup> {
+        self.groups.get(index)
     }
 
     /// 某个分组在实例世界空间下的近似中心，用于透明排序。
@@ -226,7 +228,8 @@ impl GpuMesh {
             .unwrap_or(false)
     }
 
-    fn draw_group(&self, pass: &mut wgpu::RenderPass<'_>, group: &MaterialGroup) {
+    /// 画一个材质分组；顶点/索引与 group 0 绑定由调用方先行绑好。
+    pub(crate) fn draw_group(&self, pass: &mut wgpu::RenderPass<'_>, group: &MaterialGroup) {
         if let Some(bind_group) = self.material_bind_groups.get(group.material_index) {
             pass.set_bind_group(1, bind_group, &[]);
         }

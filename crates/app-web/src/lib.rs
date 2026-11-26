@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use renderer_core::{backend, Renderer};
+use renderer_core::{backend, Renderer, ShadingRegistry};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
@@ -39,6 +39,7 @@ pub async fn init(canvas_id: &str) -> Result<(), JsValue> {
         surface,
         (canvas.width(), canvas.height()),
         wgpu::Backends::BROWSER_WEBGPU,
+        ShadingRegistry::with_builtin(),
     )
     .await
     .map_err(js_error)?;

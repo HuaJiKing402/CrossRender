@@ -12,12 +12,13 @@ use crate::{
     model::Mesh,
     overlay::FpsOverlay,
     pass::{PassDraw, PassSet, ScenePasses},
-    pipeline::PipelineCache,
+    pipeline::{PipelineCache, PipelineKey, ShadingModel},
     renderer_helpers::{
         blit_bind_group_layout, create_blit_pipeline, create_depth_texture, create_resolve_target,
         create_scene_color,
     },
     scene::{transparent_draw_order, validate_mesh, FrameUniforms, GpuMesh, Instance},
+    shading::ShadingRegistry,
     skinning::Pose,
 };
 
@@ -71,12 +72,14 @@ pub struct Renderer {
     object_layout: wgpu::BindGroupLayout,
     /// group 1 的布局：材质 uniform 与贴图。
     material_layout: wgpu::BindGroupLayout,
+    /// 着色后端注册表：决定有哪些 surface 管线与材质绑定。
+    shading: ShadingRegistry,
     /// 场景里的网格资源；实例按下标引用，同模多实例只上传一次几何。
     meshes: Vec<GpuMesh>,
     /// 场景里的实例；不透明分组按这个顺序画，透明分组另按距离排序。
     instances: Vec<Instance>,
     sampler: wgpu::Sampler,
-    ramp_sampler: wgpu::Sampler,
+    shading_sampler: wgpu::Sampler,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
     /// 场景颜色先画到这里，再由 blit pass 搬到 surface。
@@ -103,8 +106,9 @@ impl Renderer {
         surface: wgpu::Surface<'static>,
         size: (u32, u32),
         backends: wgpu::Backends,
+        shading: ShadingRegistry,
     ) -> Result<Self> {
-        Self::new_with_mesh(instance, surface, size, backends, Mesh::triangle()).await
+        Self::new_with_mesh(instance, surface, size, backends, Mesh::triangle(), shading).await
     }
 
     /// 使用自定义网格创建渲染器（无贴图基目录）。
@@ -114,9 +118,18 @@ impl Renderer {
         size: (u32, u32),
         backends: wgpu::Backends,
         mesh: Mesh,
+        shading: ShadingRegistry,
     ) -> Result<Self> {
-        Self::new_with_mesh_and_textures(instance, surface, size, backends, mesh, Path::new(""))
-            .await
+        Self::new_with_mesh_and_textures(
+            instance,
+            surface,
+            size,
+            backends,
+            mesh,
+            Path::new(""),
+            shading,
+        )
+        .await
     }
 
     /// 使用自定义网格与贴图创建渲染器。
@@ -127,6 +140,7 @@ impl Renderer {
         backends: wgpu::Backends,
         mesh: Mesh,
         texture_base_dir: &Path,
+        shading: ShadingRegistry,
     ) -> Result<Self> {
         Self::build(
             instance,
@@ -135,6 +149,7 @@ impl Renderer {
             backends,
             mesh,
             texture_base_dir,
+            shading,
         )
         .await
     }
@@ -148,8 +163,18 @@ impl Renderer {
         backends: wgpu::Backends,
         mesh: Mesh,
         texture_base_dir: &Path,
+        shading: ShadingRegistry,
     ) -> Result<Self> {
-        Self::build(instance, None, size, backends, mesh, texture_base_dir).await
+        Self::build(
+            instance,
+            None,
+            size,
+            backends,
+            mesh,
+            texture_base_dir,
+            shading,
+        )
+        .await
     }
 
     async fn build(
@@ -159,6 +184,7 @@ impl Renderer {
         backends: wgpu::Backends,
         mesh: Mesh,
         texture_base_dir: &Path,
+        shading: ShadingRegistry,
     ) -> Result<Self> {
         validate_mesh(&mesh)?;
 
@@ -287,10 +313,10 @@ impl Renderer {
             ..Default::default()
         });
 
-        // toon 图是明暗查找表，不是可平铺纹理：必须 Clamp，
-        // 否则采样到 v = 1.0 附近会回卷到另一端，亮端白色串进暗部。
-        let ramp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("toon ramp sampler"),
+        // 渐变 / 查找表类贴图不是可平铺纹理：必须 Clamp，
+        // 否则采样到边缘附近会回卷到另一端。
+        let shading_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shading sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
@@ -367,7 +393,8 @@ impl Renderer {
             texture_base_dir,
             &material_layout,
             &sampler,
-            &ramp_sampler,
+            &shading_sampler,
+            &shading,
         )?;
         let required = PassSet::scene(first_mesh.has_outline());
         let first_instance = Instance::new(&device, &object_layout, 0, &first_mesh, Mat4::IDENTITY);
@@ -378,7 +405,7 @@ impl Renderer {
             ..Default::default()
         });
 
-        let mut pipelines = PipelineCache::new(&device);
+        let mut pipelines = PipelineCache::new(&device, &shading);
         let scene_passes = ScenePasses::build(
             &mut pipelines,
             &device,
@@ -386,6 +413,7 @@ impl Renderer {
             format,
             required,
             samples,
+            &shading,
         );
 
         let depth_texture = create_depth_texture(&device, width, height, samples);
@@ -449,10 +477,11 @@ impl Renderer {
             pipeline_layout,
             object_layout,
             material_layout,
+            shading,
             meshes: vec![first_mesh],
             instances: vec![first_instance],
             sampler,
-            ramp_sampler,
+            shading_sampler,
             depth_texture,
             depth_view,
             scene_color,
@@ -497,7 +526,8 @@ impl Renderer {
             texture_base_dir,
             &self.material_layout,
             &self.sampler,
-            &self.ramp_sampler,
+            &self.shading_sampler,
+            &self.shading,
         )?;
 
         let mesh_index = self.meshes.len();
@@ -571,6 +601,7 @@ impl Renderer {
             self.target.format,
             required,
             self.target.samples,
+            &self.shading,
         );
     }
 
@@ -741,8 +772,52 @@ impl Renderer {
         });
         for scene_pass in self.scene_passes.iter() {
             log::trace!("scene pass: {}", scene_pass.label);
-            pass.set_pipeline(self.pipelines.get(scene_pass.pipeline));
             match scene_pass.draw {
+                PassDraw::DepthPrepass => {
+                    pass.set_pipeline(self.pipelines.get(scene_pass.pipeline));
+                    for instance in &self.instances {
+                        let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                            continue;
+                        };
+                        pass.set_bind_group(0, instance.bind_group(), &[]);
+                        mesh.bind(&mut pass);
+                        for (_, group) in mesh.opaque_groups() {
+                            mesh.draw_group(&mut pass, group);
+                        }
+                    }
+                }
+                PassDraw::OutlineGroups => {
+                    pass.set_pipeline(self.pipelines.get(scene_pass.pipeline));
+                    for instance in &self.instances {
+                        let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                            continue;
+                        };
+                        pass.set_bind_group(0, instance.bind_group(), &[]);
+                        mesh.bind(&mut pass);
+                        for (_, group) in mesh.outline_groups() {
+                            mesh.draw_group(&mut pass, group);
+                        }
+                    }
+                }
+                PassDraw::OpaqueGroups => {
+                    // surface 类 pass：管线按材质后端逐组选。
+                    for instance in &self.instances {
+                        let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                            continue;
+                        };
+                        pass.set_bind_group(0, instance.bind_group(), &[]);
+                        mesh.bind(&mut pass);
+                        for (_, group) in mesh.opaque_groups() {
+                            pass.set_pipeline(self.pipelines.get(PipelineKey {
+                                shading: ShadingModel::Surface(
+                                    mesh.material_backend(group.material_index),
+                                ),
+                                ..scene_pass.pipeline
+                            }));
+                            mesh.draw_group(&mut pass, group);
+                        }
+                    }
+                }
                 PassDraw::TransparentGroupsOrdered => {
                     // 顺序是全局的，所以按 (实例, 分组) 直接画，不按实例分组循环。
                     for &(instance_index, group_index) in &transparent_draws {
@@ -752,23 +827,18 @@ impl Renderer {
                         let Some(mesh) = self.meshes.get(instance.mesh()) else {
                             continue;
                         };
-                        pass.set_bind_group(0, instance.bind_group(), &[]);
-                        mesh.bind(&mut pass);
-                        mesh.draw_transparent(&mut pass, &[group_index]);
-                    }
-                }
-                draw_kind => {
-                    for instance in &self.instances {
-                        let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                        let Some(group) = mesh.group(group_index) else {
                             continue;
                         };
                         pass.set_bind_group(0, instance.bind_group(), &[]);
                         mesh.bind(&mut pass);
-                        match draw_kind {
-                            PassDraw::OpaqueGroups => mesh.draw_opaque(&mut pass),
-                            PassDraw::OutlineGroups => mesh.draw_outline(&mut pass),
-                            PassDraw::TransparentGroupsOrdered => unreachable!("handled above"),
-                        }
+                        pass.set_pipeline(self.pipelines.get(PipelineKey {
+                            shading: ShadingModel::Surface(
+                                mesh.material_backend(group.material_index),
+                            ),
+                            ..scene_pass.pipeline
+                        }));
+                        mesh.draw_group(&mut pass, group);
                     }
                 }
             }

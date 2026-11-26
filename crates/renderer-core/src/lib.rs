@@ -14,10 +14,13 @@ mod pipeline;
 pub mod renderer;
 mod renderer_helpers;
 mod scene;
+pub mod shading;
 pub mod skinning;
 
 pub use camera::OrbitCamera;
 pub use capture::FrameImage;
 pub use gpu::GpuContext;
+
+pub use shading::{ShadingBackend, ShadingData, ShadingRegistry, Unlit, UnlitBackend};
 
 pub use renderer::Renderer;
