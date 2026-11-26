@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use mmd::vmd;
-use renderer_core::{backend, model, Renderer};
+use renderer_core::{backend, import, model, Renderer};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalPosition,
@@ -34,13 +34,11 @@ fn vmd_path_from_args_or_env() -> Option<String> {
     env::args().nth(2).or_else(|| env::var("VMD_PATH").ok())
 }
 
-/// MMD 专有格式（PMX）走资源层，其余交给内核的通用装载器。
+/// 所有模型都走导入器注册表：内核内置 OBJ/glTF，MMD 插件注册 PMX。
 fn load_model(path: &str) -> Result<model::Mesh> {
-    if path.to_ascii_lowercase().ends_with(".pmx") {
-        mmd::pmx::load_pmx_from_path(path)
-    } else {
-        model::load_from_path(path)
-    }
+    let mut registry = import::ImportRegistry::with_builtin();
+    registry.register(Box::new(mmd::pmx::PmxImporter));
+    registry.load(path)
 }
 
 #[derive(Default)]

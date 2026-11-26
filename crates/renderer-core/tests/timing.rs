@@ -5,13 +5,14 @@
 
 use std::path::Path;
 
-use renderer_core::{backend, model, Renderer};
+use renderer_core::{backend, import, Renderer};
 
 #[test]
 fn gpu_timing_is_optional_and_never_fake() {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let mesh =
-        model::load_from_path(models.join("test_cube_stack.obj")).expect("test model should load");
+    let mesh = import::ImportRegistry::with_builtin()
+        .load(models.join("test_cube_stack.obj"))
+        .expect("test model should load");
     let mut renderer = pollster::block_on(Renderer::new_headless(
         backend::create_instance(),
         (160, 120),

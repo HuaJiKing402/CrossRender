@@ -4,6 +4,8 @@ pub mod camera;
 pub mod capture;
 mod fps;
 pub mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod import;
 mod material;
 pub mod model;
 mod overlay;

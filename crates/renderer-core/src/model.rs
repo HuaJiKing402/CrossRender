@@ -1,5 +1,3 @@
-use anyhow::{anyhow, Result};
-
 pub mod gltf;
 pub mod obj;
 pub mod texture;
@@ -311,24 +309,4 @@ pub(crate) fn color_from_normal(normal: [f32; 3]) -> [f32; 3] {
         0.55 + 0.30 * normal[1].abs(),
         0.75 + 0.20 * normal[2].abs(),
     ]
-}
-
-/// 按扩展名加载自定义模型：OBJ / glTF / GLB。
-///
-/// 格式特有的装载器（PMX 等）放在各自的资源 crate 里，内核只处理这里的通用格式。
-#[cfg(not(target_arch = "wasm32"))]
-pub fn load_from_path(path: impl AsRef<std::path::Path>) -> Result<Mesh> {
-    let path = path.as_ref();
-    let extension = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .ok_or_else(|| anyhow!("model path has no extension: {}", path.display()))?;
-    match extension.as_str() {
-        "obj" => obj::load_from_path(path),
-        "gltf" | "glb" => gltf::load_from_path(path),
-        other => Err(anyhow!(
-            "unsupported model format: .{other} (use obj/gltf/glb)"
-        )),
-    }
 }

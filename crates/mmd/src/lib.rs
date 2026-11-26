@@ -6,5 +6,5 @@
 pub mod pmx;
 pub mod vmd;
 
-pub use pmx::{load_pmx, load_pmx_from_path};
+pub use pmx::{load_pmx, load_pmx_from_path, PmxImporter};
 pub use vmd::parse_vmd;

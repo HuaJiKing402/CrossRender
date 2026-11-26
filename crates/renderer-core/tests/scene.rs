@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Vec3};
-use renderer_core::{backend, capture::FrameImage, model, Renderer};
+use renderer_core::{backend, capture::FrameImage, import, Renderer};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
@@ -21,7 +21,8 @@ fn models_dir() -> PathBuf {
 
 fn headless(model_file: &str) -> Renderer {
     let models = models_dir();
-    let mesh = model::load_from_path(models.join(model_file))
+    let mesh = import::ImportRegistry::with_builtin()
+        .load(models.join(model_file))
         .unwrap_or_else(|error| panic!("failed to load {model_file}: {error:#}"));
     let mut renderer = pollster::block_on(Renderer::new_headless(
         backend::create_instance(),
@@ -100,7 +101,8 @@ fn a_second_mesh_is_a_separate_resource() {
     let single = visible_pixels(&render(&mut renderer));
 
     let models = models_dir();
-    let stack = model::load_from_path(models.join("test_cube_stack.obj"))
+    let stack = import::ImportRegistry::with_builtin()
+        .load(models.join("test_cube_stack.obj"))
         .expect("test_cube_stack.obj should load");
     renderer
         .add_mesh(

@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use renderer_core::import::ModelImporter;
 use renderer_core::model::{
     texture::BUILTIN_RAMP_COUNT, Bone, MaterialGroup, MaterialProfile, Mesh, MeshVertex,
     OutlineStyle, RampSlot, ShadingData, SphereMap, SphereMode, ToonParams,
@@ -449,6 +450,23 @@ pub fn load_pmx_from_path(path: impl AsRef<std::path::Path>) -> Result<Mesh> {
         .and_then(|s| s.to_str())
         .unwrap_or("pmx-model");
     load_pmx(&bytes, fallback)
+}
+
+/// PMX 导入器：注册进 `ImportRegistry` 后，内核即可按扩展名加载 PMX。
+pub struct PmxImporter;
+
+impl ModelImporter for PmxImporter {
+    fn name(&self) -> &'static str {
+        "pmx"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["pmx"]
+    }
+
+    fn load(&self, path: &std::path::Path) -> Result<Mesh> {
+        load_pmx_from_path(path)
+    }
 }
 
 #[cfg(test)]

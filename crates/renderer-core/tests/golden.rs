@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use renderer_core::{backend, capture::FrameImage, model, Renderer};
+use renderer_core::{backend, capture::FrameImage, import, Renderer};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
@@ -43,7 +43,8 @@ const ORBIT_PITCH_PIXELS: f32 = 70.0;
 /// 用固定相机把模型渲染到离屏目标，取回像素。
 fn render(model_file: &str) -> FrameImage {
     let models = models_dir();
-    let mesh = model::load_from_path(models.join(model_file))
+    let mesh = import::ImportRegistry::with_builtin()
+        .load(models.join(model_file))
         .unwrap_or_else(|error| panic!("failed to load {model_file}: {error:#}"));
     let mut renderer = pollster::block_on(Renderer::new_headless(
         backend::create_instance(),
