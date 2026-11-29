@@ -14,7 +14,7 @@ MMD（PMX / VMD）是第一个完整接入的格式与着色模型；它的专�
 |---|---|---|
 | 网格装载（OBJ / glTF / GLB） | ✅ | `import::ImportRegistry` 按扩展名分发 |
 | PMX 装载 | ✅ | 独立 `mmd` crate：几何、材质、骨骼、贴图路径 |
-| VMD 动画 | ⚠️ | 能解析能播；按 `elapsed * 60` 采样，实际是 **2× 速**，到尾帧 clamp 不循环，贝塞尔插值未生效 |
+| VMD 动画 | ⚠️ | 能解析能播；秒→帧按 `AnimationClip.frame_rate`（VMD 取 30）换算，`Loop`（默认）循环、`Once` 停在末帧；关键帧之间仍是线性插值，贝塞尔未生效 |
 | 骨骼蒙皮 | ✅ | CPU 算矩阵 + storage buffer，最多 4 权重 |
 | Toon 明暗 | ⚠️ | `mmd` crate 的 toon 后端：ramp 查表 + 逐贴图轴向检测 + Clamp 采样；已接阴影图，但阴影是整体乘在颜色上，不参与 ramp 取样坐标 |
 | 描边 | ✅ | 独立 pass，`cull Front`，跳过透明材质 |
@@ -32,6 +32,8 @@ MMD（PMX / VMD）是第一个完整接入的格式与着色模型；它的专�
 | 光源列表 | ⚠️ | 最多 4 盏方向光；第一盏决定 toon 色阶轴与阴影方向，其余只叠颜色 |
 | 视锥剔除 | ✅ | 实例 AABB × 6 个视锥平面；透明分组复用同一份可见性结果 |
 | 材质变体 | ✅ | 逐材质 `Cull`：`None`（双面）/ `Back`（闭合网格）。PMX 按 `flags & 0x01` 分流，双面材质同时不画描边壳 |
+| 贴图 mipmap | ✅ | 漫反射贴图上传时生成完整 mip 链，2×2 盒式滤波在线性空间做（sRGB 解码→平均→编码）；ramp / 渐变查找表保持单层，避免污染采样 |
+| 贴图块压缩 | ⚠️ | 设备支持 BC 时，不透明且尺寸是 4 的整数倍的贴图走 BC1（带 mip 链）；带 alpha 或非 4 倍数回退 `Rgba8UnormSrgb`；BC7 未做 |
 | 无头渲染 | ✅ | `Renderer::new_headless` + `render_offscreen`，不需要窗口与交换链 |
 | 画面读回 / 截图 | ✅ | `read_scene_rgba` 返回 RGBA8，`capture_png` 直接落盘 |
 | 画面回归测试 | ✅ | `tests/golden.rs`，基线图在 `tests/golden/` |
@@ -90,8 +92,8 @@ rendered 5 frames
 测试分两步跑，内核与插件各测各的：
 
 ```bash
-cargo test -p renderer-core    # 内核，47 个：不含任何 MMD 依赖
-cargo test -p mmd              # 插件，9 个：PMX/VMD 解析、toon 表与后端
+cargo test -p renderer-core    # 内核，71 个：不含任何 MMD 依赖
+cargo test -p mmd              # 插件，10 个：PMX/VMD 解析、toon 表与后端
 ```
 
 内核的依赖图里没有 `mmd`（`cargo tree -p renderer-core -e normal,dev,build` 里搜不到它），所以内核的用例不会因为插件改动而红，插件坏了也不会拖住内核的门禁。内核这一侧覆盖 OBJ/glTF 解析、内置网格、骨骼蒙皮、相机、FPS 统计、节点树、光源列表、视锥剔除、阴影图、画面回读与像素封装、黄金图回归、GPU 计时契约，以及一个 Vulkan 适配器冒烟测试；PMX/VMD 与 toon 的用例都在 `mmd` 里。
@@ -112,8 +114,8 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | 任何 warning 即失败 |
 | 构建 | `cargo build --workspace` | — |
 | 分层约束 | `cargo tree -p renderer-core -e normal,dev,build` | 依赖图里出现 `mmd` 即失败 |
-| 内核测试 | `cargo test -p renderer-core` | 59 个测试 |
-| 插件测试 | `cargo test -p mmd` | 9 个测试 |
+| 内核测试 | `cargo test -p renderer-core` | 71 个测试 |
+| 插件测试 | `cargo test -p mmd` | 10 个测试 |
 | 多实例 | `cargo test -p renderer-core --test scene` | 加实例/加网格后画面必须多出内容，错下标必须报错，父节点移动必须带动子实例，视锥外实例必须被剔除且画面逐像素不变 |
 | 阴影图 | `cargo test -p renderer-core --test shadow` | 光源 pass 必须往深度图里写进纹素；受光后端画墙 + 立方体时，墙上至少 150 个像素要比"只有墙"暗 20 以上 |
 | 画面回归 | `cargo test -p renderer-core --test golden` | 平均通道差 ≤ 3，且单像素差 > 8 的占比 ≤ 1% |
@@ -180,7 +182,7 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 
 | crate | 职责 | 关键文件 |
 |---|---|---|
-| `renderer-core` | 平台无关内核：设备、surface、场景、管线、材质、pass、帧呈现 | `gpu.rs`、`scene.rs`、`renderer.rs`、`pass.rs`、`pipeline.rs`、`material.rs`、`frame.rs`、`tonemap.rs`、`renderer_helpers.rs` |
+| `renderer-core` | 平台无关内核：设备、surface、场景、管线、材质、pass、帧呈现 | `gpu.rs`、`scene.rs`、`renderer.rs`、`pass.rs`、`pipeline.rs`、`material.rs`、`frame.rs`、`tonemap.rs`、`model/texture.rs`、`model/bc1.rs`、`animation/mod.rs`、`renderer_helpers.rs` |
 | `mmd` | MMD 资源层：PMX / VMD 解析 + toon 着色后端 | `pmx.rs`、`vmd.rs`、`toon.rs` |
 | `app-desktop` | `winit` 窗口、输入、帧循环 | `main.rs` |
 | `app-web` | wasm32 + canvas | `lib.rs` |
@@ -244,6 +246,10 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 
 **贴图表**：`TextureTable` 只持有模型漫反射贴图与一张白色兜底；ramp 这类着色专用查找表由各后端在构建材质绑定时自己准备。
 
+**mip 链**：漫反射贴图上传时逐层生成到 1×1（层数 = `log2(最长边)+1`）。盒式滤波在**线性空间**做：先把 sRGB 像素解码成线性值求平均，再编码回去——直接在编码值上平均会让高对比区域的 mip 偏暗（2×2 黑白块会得到 128 而不是 188）。编码走 64K 项 LUT（`OnceLock`）而不是逐像素 `powf`。渐变 / 查找表贴图不能带 mip：ramp 靠 UV 取一次，mip 会按导数选层，取样值就不再是"色阶"。
+
+**块压缩**：设备启用 `TEXTURE_COMPRESSION_BC` 时（`GpuContext` 在拿到适配器后按能力申请），不透明贴图走 `Bc1RgbaUnormSrgb`。编码器在 `model::bc1`：4×4 块取每通道 min/max 作 RGB565 端点、逐像素选最近色，纯 CPU、可单测。两条硬约束：尺寸必须是 4 的整数倍（否则回退 `Rgba8UnormSrgb`），mip 链只能缩到"还是 4 倍数"的那一层（块压缩纹理补边会改变 UV 取到的像素）。`Renderer::texture_memory_bytes()` / `compressed_texture_count()` 报告实际占用，桌面端启动时打印一行 `Textures: 11 compressed of 14, 23.9 MiB`。
+
 **描边**：沿蒙皮后的法线外扩出壳，宽度 = `0.012 × 材质 edge_scale`（CPU 侧算好绝对值），`cull Front` 只留背面壳，深度由 prepass 提供。
 
 **材质变体**：`MaterialProfile.cull` 只有两态——`None` 双面、`Back` 剔除背面，默认 `None`（改默认会静默改变历史画面）。`ScenePasses` 为「每个后端 × 两种剔除」预建管线，绘制时按 `mesh.material_cull(group.material_index)` 现取，换材质只换管线、不重建。PMX 的 `flags & 0x01` 翻成 `Cull::None`，其余为 `Cull::Back`；双面材质同时不生成描边壳——“外扩 + 只留背面”对没有体积的薄片不成立，壳会盖在片上变成一团黑。
@@ -268,11 +274,11 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 
 ## 已知限制
 
-1. 动画速度是名义值的 2 倍，且不循环（`clip.sample(elapsed * 60.0)` 而 VMD 是 30 fps 语义）。
+1. 关键帧之间是线性插值，VMD 的贝塞尔控制点读进来但不生效；`Loop` 用末帧号取模，首尾帧不重叠时会有一次跳变。
 2. 光照只有方向光，最多 4 盏（uniform 里的定长数组）；第 0 盏决定 toon 色阶轴、高光与阴影方向，其余只叠颜色，没有逐光衰减，也不投影。
 3. 阴影只有单级：1024 深度图、一盏灯、只覆盖不透明分组；硬边（比较采样线性过滤，无 PCF）、无级联、透明材质只采样不投影。toon 侧的阴影是整体乘在最终颜色上，不参与 ramp 取样坐标，所以观感是"压暗"而不是"落到影色端"。
 4. 颜色空间规则仍不完整：贴图按 sRGB 解码、材质色与顶点色当线性值直接用；场景是线性 HDR（`Rgba16Float`），sRGB 编码只发生在 tonemap 的输出目标上，中间没有逐材质的色彩管理。
-5. 贴图无 mipmap、无压缩格式；14 张 800×800 在 debug 下启动约 9 秒。
+5. 贴图在 CPU 侧同步解码 + 生成 mip + BC1 编码，全部发生在启动时：本机模型 14 张贴图（有效 13 张，共 41.8M 像素，最大两张 4096×2048）在 debug 下这一段约 20 秒、release 下约 0.3 秒；跑 5 帧 + 截图整体 debug 约 30 秒、release 2.6 秒。异步加载还没做。
 6. MSAA 只在场景目标上开（4x→2x→关，由 HDR 格式的采样特性决定）；blit 到 surface 仍是单采样，不改变最终呈现的采样数。
 7. 每个实例一份 uniform buffer 与一个 group 0 绑定；实例上千时这部分开销随实例数线性增长，下一步是把每对象数据并进一张 storage buffer，用索引或动态 offset 取。
 8. 每个材质一个 uniform buffer 与一个 bind group，材质数量上升后绑定开销线性增长。
@@ -295,7 +301,7 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 | M2 | v0.10.0 | MMD 插件化 | 导入器注册表、材质多 pass、着色扩展点、toon 整体下沉 mmd | **完成**（tag `v0.10.0`） |
 | M2.5 | v0.11.0 | 帧图与后处理 | 颜色目标参数化、多 pass、HDR 中间目标与 tonemap | **完成**（与 M3 同 tag `v0.11.0`）：颜色目标参数化、tonemap 作为真实第二条全屏 pass、三条曲线 + 曝光 |
 | M3 | v0.11.0 | 场景与光照 | 节点树、光源列表、视锥剔除、shadow map、材质变体 | **完成**（tag `v0.11.0`）：阴影为单级硬边、内核 `lit` 后端自验收；材质变体只做剔除分流，未做绕序归一 |
-| M4 | v0.12.0 | 资产与动画 | 异步加载、mipmap、压缩纹理、动画修正 | 未开始 |
+| M4 | v0.12.0 | 资产与动画 | 异步加载、mipmap、压缩纹理、动画修正 | 进行中：动画修正、mipmap、BC1 压缩已提交；异步加载待做 |
 | M5 | v1.0.0 | 平台与发布 | 多平台验证、文档重写、版本与性能基线 | 未开始 |
 
 每个里程碑以「先有验收手段，再谈功能」为原则；M0 排在最前就是为了让后续每一步都有可自动判定的依据。
