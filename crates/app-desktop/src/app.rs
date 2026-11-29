@@ -32,7 +32,9 @@ pub(crate) struct App {
     renderer: Option<Renderer>,
     config: AppConfig,
     frame_count: u32,
-    last_frame: Option<Instant>,
+    /// 下一帧的目标时刻。按「上一目标 + 间隔」推进，抖动不会累积成掉帧。
+    next_deadline: Option<Instant>,
+    prev_redraw: Option<Instant>,
     ui_visible: bool,
     ui: Option<EguiOverlay>,
     diagnostics: Option<DiagnosticsCollector>,
@@ -75,7 +77,16 @@ impl App {
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        // 节奏按「上一目标时刻 + 间隔」推进；用帧结束时刻推下一帧会把渲染耗时
+        // 和等待叠在一起，60 的目标只能跑到 40 出头。
         let now = Instant::now();
+        if let Some(prev) = self.prev_redraw {
+            log::debug!(
+                "frame interval {:.2} ms",
+                now.duration_since(prev).as_secs_f64() * 1000.0
+            );
+        }
+        self.prev_redraw = Some(now);
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -123,10 +134,8 @@ impl App {
         if let Some(limit) = self.config.max_frames {
             if self.frame_count >= limit {
                 self.finish_run(event_loop);
-                return;
             }
         }
-        self.last_frame = Some(Instant::now());
     }
 
     /// 跑够 `MAX_FRAMES` 之后：按需截图、报 GPU 时间，然后退出。
@@ -180,7 +189,9 @@ impl ApplicationHandler for App {
                 self.renderer = Some(scene.renderer);
                 self.ui = scene.ui;
                 self.diagnostics = scene.diagnostics;
-                self.last_frame = Some(Instant::now());
+                let now = Instant::now();
+                self.prev_redraw = Some(now);
+                self.next_deadline = Some(now + INTERACTIVE_FRAME_INTERVAL);
             }
             Err(message) => self.fail(event_loop, message),
         }
@@ -261,15 +272,23 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let deadline = self.last_frame.unwrap_or_else(Instant::now) + INTERACTIVE_FRAME_INTERVAL;
-        if Instant::now() >= deadline {
-            self.last_frame = Some(Instant::now());
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
-        } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let deadline = self.next_deadline.unwrap_or_else(Instant::now);
+        let now = Instant::now();
+        if now >= deadline {
+            // 落后超过一帧就别追赶了，直接以当前时刻重新排；否则连排两帧、越排越挤。
+            let next = if now.duration_since(deadline) > INTERACTIVE_FRAME_INTERVAL {
+                now + INTERACTIVE_FRAME_INTERVAL
+            } else {
+                deadline + INTERACTIVE_FRAME_INTERVAL
+            };
+            self.next_deadline = Some(next);
+            window.request_redraw();
+            return;
         }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
 }
 
