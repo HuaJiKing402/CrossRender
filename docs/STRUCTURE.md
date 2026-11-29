@@ -50,6 +50,18 @@ app-desktop / app-web / app-android / app-apple
 
 `lib.rs` 只做两件事：声明模块、把对外稳定的类型 `pub use` 出去。新增公开类型时先想它属于哪个模块，再决定要不要进 `lib.rs` 的再导出。
 
+`app-desktop` 按「启动 / 循环 / UI」三段分，入口只留一行调用：
+
+| 路径 | 职责 | 关键类型 |
+|---|---|---|
+| `main.rs` | 起日志、读配置、把事件循环交给 `app` | — |
+| `boot.rs` | 环境变量与路径解析；建窗口/surface、装模型与贴图、配 tonemap、装动画、建 UI | `AppConfig`、`Scene` |
+| `app.rs` | 事件顺序（快捷键 → egui → 场景输入 → 重绘）、无头帧数上限、截图退出 | `App` |
+| `ui/` | egui 诊断面板：浮层、面板数据、i18n、输入路由 | `EguiOverlay`、`DiagnosticsCollector` |
+
+边界：`boot.rs` 只做「配置 → 可渲染的现场」，不碰事件循环、不决定何时退出；`app.rs` 只做时序与撤场，不自己装资源。
+
+
 ## 3. 命名与拆分规则
 
 写新代码时按这四条判断位置：
@@ -59,7 +71,7 @@ app-desktop / app-web / app-android / app-apple
 3. **一个文件只放一类数据**：类型与表放 `mod.rs`，算法放同级子文件；子文件通过 `pub use` 回到父模块，外部路径不变。
 4. **对父模块可见用 `pub(super)`**：跨文件调用的内部方法用它，不用 `pub(crate)` 放大可见性；公共 API 才用 `pub`。
 
-文件长度参考线：**超过 600 行就该找缝**。当前最长的是 `app-desktop/src/main.rs`（443 行，窗口与事件循环本来就该在一处）和 `mmd/src/pmx.rs`（451 行，单一格式的解析器）。
+文件长度参考线：**超过 600 行就该找缝**。当前最长的是 `renderer-core/src/scene.rs`（505 行）和 `mmd/src/pmx.rs`（451 行）：前者要按 `mesh/instance/lighting` 分，后者是单一格式的解析器。`app-desktop` 三个文件都在 300 行以内（`app.rs` 286、`boot.rs` 230、`main.rs` 14），不需要再切。
 
 ## 4. 一帧的数据流与模块对应
 
@@ -84,7 +96,6 @@ read_* / capture_png  renderer/readback.rs 测试与截图专用，不放进每�
 | `scene.rs`（505 行） | 网格资源、实例、光照 uniform 混在一起 | 按 `mesh/instance/lighting` 三分 |
 | `model.rs`（280 行） | 顶点、骨骼、材质、剔除四类类型 | 拆 `model/{mesh,material,bone}.rs`，`mod.rs` 只留再导出 |
 | `mmd/src/pmx.rs`（451 行） | 解析 + toon 参数翻译 + 导入器 | 拆 `pmx/{parser,toon}.rs` |
-| `app-desktop/src/main.rs`（443 行） | 事件循环、环境变量、模型装载、截图 | 拆 `app.rs` 与 `boot.rs` |
 | `docs/ARCHITECTURE.md` | 早于 M2.5/M3/M4 的插图版说明 | 由维护者重写，本文档只做目录与边界 |
 
-拆分原则与已完成的 `renderer/` 一致：**纯搬运、公共路径不变、每一步 `scripts/check.ps1` 通过再提交**。
+拆分原则与已完成的 `renderer/`、`model/texture/`、`app-desktop/` 一致：**纯搬运、公共路径不变、每一步 `scripts/check.ps1` 通过再提交**。`app-desktop` 没有单测，那次是靠「同一模型同一帧的截图与拆分前 0 像素差」自证的。
