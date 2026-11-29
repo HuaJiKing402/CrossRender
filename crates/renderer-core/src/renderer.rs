@@ -17,7 +17,9 @@ use crate::{
     pass::{PassDraw, PassLayouts, PassSet, ScenePasses},
     pipeline::{PipelineCache, PipelineKey, ShadingModel},
     present::{PresentFrame, PresentOverlay},
-    renderer_helpers::{blit_bind_group_layout, create_blit_pipeline, create_depth_texture},
+    renderer_helpers::{
+        blit_bind_group_layout, create_blit_pipeline, create_depth_texture, HDR_FORMAT,
+    },
     scene::{
         transparent_draw_order, validate_mesh, FrameUniforms, GpuMesh, Instance, Light, Lighting,
         LEGACY_LIGHT_DIRECTION,
@@ -25,6 +27,7 @@ use crate::{
     shading::ShadingRegistry,
     shadow::{fit_light_projection, ShadowMap, SHADOW_MAP_SIZE},
     skinning::Pose,
+    tonemap::{Tonemap, TonemapPass},
 };
 
 /// 时间戳查询需要的缓冲区：一个接时间戳解析结果，一个给 CPU 映射读回。
@@ -94,9 +97,14 @@ pub struct Renderer {
     shading_sampler: wgpu::Sampler,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
-    /// 场景颜色目标：内部按采样数决定要不要多重采样附件，
-    /// 解析后的单采样结果同时供 blit、回读与截图使用。
-    scene_target: ColorTarget,
+    /// HDR 中间目标（`Rgba16Float`）：场景的真实辐射值，不再被 0..1 截断。
+    /// 与呈现目标同采样数，开 MSAA 时 pass 结束解析成单采样供 tonemap 采样。
+    hdr_target: ColorTarget,
+    /// 呈现目标（surface 格式、单采样）：tonemap 写这里，blit、回读与截图都看它。
+    present_target: ColorTarget,
+    /// 色调映射参数（曲线 + 曝光）与对应的 pass。
+    tonemap: Tonemap,
+    tonemap_pass: TonemapPass,
     blit_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
     blit_pipeline: wgpu::RenderPipeline,
@@ -274,15 +282,16 @@ impl Renderer {
             None => (wgpu::TextureFormat::Rgba8UnormSrgb, None),
         };
 
-        // 多重采样级别由格式特性决定；深度附件必须同采样数，跟不上就整体关掉。
-        let color_features = adapter.get_texture_format_features(format);
+        // 多重采样级别由场景目标的格式特性决定（现在是 HDR 的 f16，不是 surface
+        // 格式）；深度附件必须同采样数，跟不上就整体关掉。
+        let color_features = adapter.get_texture_format_features(HDR_FORMAT);
         let depth_features =
             adapter.get_texture_format_features(crate::renderer_helpers::DEPTH_FORMAT);
         let mut samples = crate::renderer_helpers::choose_sample_count(color_features.flags);
         if !depth_features.flags.sample_count_supported(samples) {
             samples = 1;
         }
-        log::info!("scene target: {format:?}, {samples}x samples");
+        log::info!("scene target: {HDR_FORMAT:?}, {samples}x samples (present: {format:?})");
 
         // 绑定布局与采样器是全场景共用的；网格资源与实例各自持有自己的 GPU 数据。
         let object_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -430,6 +439,8 @@ impl Renderer {
         });
 
         let mut pipelines = PipelineCache::new(&device, &shading);
+        // 场景管线的颜色格式是 HDR 中间目标，与 surface 格式无关：呈现格式由
+        // tonemap 管道负责。两者混用会被 wgpu 判为 "pipeline targets 不兼容"。
         let scene_passes = ScenePasses::build(
             &mut pipelines,
             &device,
@@ -437,7 +448,7 @@ impl Renderer {
                 base: &pipeline_layout,
                 surface: &surface_layout,
             },
-            format,
+            HDR_FORMAT,
             required,
             samples,
             &shading,
@@ -446,11 +457,18 @@ impl Renderer {
         let depth_texture = create_depth_texture(&device, width, height, samples);
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // 场景颜色目标 + 搬运管线：渲染先落到自己的颜色纹理，再 blit 到 surface。
-        // 开 MSAA 时场景画进多重采样附件，pass 结束时解析进单采样结果；
-        // 关闭时场景直接画进单采样纹理。无头模式这条链停在场景目标上，
-        // 回读与截图都从它取数据。
-        let scene_target = ColorTarget::new(&device, width, height, format, samples);
+        // 颜色链：场景 → HDR 中间目标 → tonemap → 呈现目标 → blit 到 surface。
+        // 无头模式这条链停在呈现目标上，回读与截图都从它取数据。
+        //
+        // 场景原来直接画在 surface 格式的 8 位 sRGB 目标上，值到 1 就截断；
+        // 换成 Rgba16Float 之后着色结果按真实辐射值保留，只有 tonemap 这一步
+        // 才换成显示值，所以默认的 `None` 曲线必须与旧画面等价。
+        let hdr_target = ColorTarget::new(&device, width, height, HDR_FORMAT, samples);
+        let present_target = ColorTarget::new(&device, width, height, format, 1);
+        let tonemap = Tonemap::default();
+        let tonemap_pass = TonemapPass::new(&device, hdr_target.view(), format);
+        tonemap_pass.write(&queue, tonemap);
+
         let blit_layout = blit_bind_group_layout(&device);
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("blit sampler"),
@@ -468,7 +486,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(scene_target.view()),
+                    resource: wgpu::BindingResource::TextureView(present_target.view()),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -505,7 +523,10 @@ impl Renderer {
             shading_sampler,
             depth_texture,
             depth_view,
-            scene_target,
+            hdr_target,
+            present_target,
+            tonemap,
+            tonemap_pass,
             blit_layout,
             blit_sampler,
             blit_pipeline,
@@ -699,7 +720,7 @@ impl Renderer {
                 base: &self.pipeline_layout,
                 surface: &self.surface_layout,
             },
-            self.target.format,
+            HDR_FORMAT,
             required,
             self.target.samples,
             &self.shading,
@@ -720,7 +741,10 @@ impl Renderer {
         self.depth_view = self
             .depth_texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.scene_target = ColorTarget::new(self.gpu.device(), width, height, format, samples);
+        self.hdr_target = ColorTarget::new(self.gpu.device(), width, height, HDR_FORMAT, samples);
+        self.present_target = ColorTarget::new(self.gpu.device(), width, height, format, 1);
+        self.tonemap_pass
+            .rebind(self.gpu.device(), self.hdr_target.view());
         self.blit_bind_group = self
             .gpu
             .device()
@@ -730,7 +754,7 @@ impl Renderer {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(self.scene_target.view()),
+                        resource: wgpu::BindingResource::TextureView(self.present_target.view()),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -770,6 +794,8 @@ impl Renderer {
         self.sync_instance_transforms();
 
         let now = Instant::now();
+        // 色调映射参数每帧写一次：16 字节，换来"改曝光不用重建绑定"。
+        self.tonemap_pass.write(self.gpu.queue(), self.tonemap);
         if let Some(overlay) = &mut self.fps_overlay {
             overlay.tick(now);
             overlay.update(
@@ -1066,9 +1092,15 @@ impl Renderer {
         pass.draw(0..3, 0..1);
     }
 
+    /// 把 HDR 中间目标映射进呈现目标。这是颜色链上唯一的"换显示值"一步。
+    fn encode_tonemap(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.tonemap_pass
+            .encode(encoder, self.present_target.view());
+    }
+
     /// 只渲染到离屏颜色目标，不碰 surface。
     ///
-    /// 无头模式、截图与画面回归测试走这里；结果留在场景目标里，
+    /// 无头模式、截图与画面回归测试走这里；结果留在呈现目标里，
     /// 由回读接口取走。
     pub fn render_offscreen(&mut self) -> Result<()> {
         self.prepare_frame();
@@ -1078,7 +1110,8 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("offscreen frame encoder"),
                 });
-        self.encode_scene(&mut encoder, &self.scene_target);
+        self.encode_scene(&mut encoder, &self.hdr_target);
+        self.encode_tonemap(&mut encoder);
         self.gpu.queue().submit(Some(encoder.finish()));
         Ok(())
     }
@@ -1136,7 +1169,8 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("frame encoder"),
                 });
-        self.encode_scene(&mut encoder, &self.scene_target);
+        self.encode_scene(&mut encoder, &self.hdr_target);
+        self.encode_tonemap(&mut encoder);
         self.encode_blit(&mut encoder, &view_texture);
         if let Some(overlay) = overlay {
             overlay.encode(PresentFrame {
@@ -1186,7 +1220,7 @@ impl Renderer {
                 });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: self.scene_target.texture(),
+                texture: self.present_target.texture(),
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1249,6 +1283,94 @@ impl Renderer {
         readback.unmap();
 
         Ok(FrameImage::new(width, height, pixels))
+    }
+
+    /// 回读 HDR 中间目标（行优先、RGBA 浮点）。
+    ///
+    /// 这是"进 tonemap 之前"的真实辐射值，`read_scene_rgba` 看到的是它映射之后的
+    /// 8 位结果。两者一起用才能证明 HDR 中间目标确实保留了超过 1 的亮度。
+    /// 会阻塞等 GPU，只给测试与调试用。
+    pub fn read_hdr_rgba(&self) -> Result<Vec<[f32; 4]>> {
+        let width = self.target.width;
+        let height = self.target.height;
+        let bytes_per_texel = 8;
+        let unpadded_bytes_per_row = width * bytes_per_texel;
+        let padded_bytes_per_row = unpadded_bytes_per_row
+            .div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+
+        let readback = self.gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr readback"),
+            size: (padded_bytes_per_row as u64) * (height as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            self.gpu
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("hdr readback encoder"),
+                });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.hdr_target.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.gpu.queue().submit(Some(encoder.finish()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        self.gpu
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| anyhow!("waiting for the hdr readback failed: {error:?}"))?;
+        receiver
+            .recv()
+            .map_err(|_| anyhow!("hdr readback callback was dropped"))?
+            .map_err(|error| anyhow!("hdr readback mapping failed: {error:?}"))?;
+
+        let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
+        {
+            let view = readback
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|error| anyhow!("failed to map the hdr readback buffer: {error:?}"))?;
+            for row in 0..height as usize {
+                let start = row * padded_bytes_per_row as usize;
+                let end = start + unpadded_bytes_per_row as usize;
+                for texel in view[start..end].as_chunks::<8>().0 {
+                    let mut channels = [0f32; 4];
+                    for (index, channel) in channels.iter_mut().enumerate() {
+                        let bits = u16::from_le_bytes([texel[index * 2], texel[index * 2 + 1]]);
+                        *channel = half_to_f32(bits);
+                    }
+                    pixels.push(channels);
+                }
+            }
+        }
+        readback.unmap();
+
+        Ok(pixels)
     }
 
     /// 回读阴影图的深度（0..1，行优先）。会阻塞等 GPU，只给测试与调试用。
@@ -1349,7 +1471,8 @@ impl Renderer {
         // 用编码器级时间戳把整段场景包起来：不依赖某个 render pass 的首尾，
         // 后面加 pass 或换帧结构都不用改这里。
         encoder.write_timestamp(&timer.query_set, 0);
-        self.encode_scene(&mut encoder, &self.scene_target);
+        self.encode_scene(&mut encoder, &self.hdr_target);
+        self.encode_tonemap(&mut encoder);
         encoder.write_timestamp(&timer.query_set, 1);
         encoder.resolve_query_set(&timer.query_set, 0..2, &timer.resolve, 0);
         encoder.copy_buffer_to_buffer(&timer.resolve, 0, &timer.readback, 0, 16);
@@ -1517,5 +1640,42 @@ impl Renderer {
 
     pub fn instance(&self) -> &wgpu::Instance {
         self.gpu.instance()
+    }
+
+    /// 设置色调映射曲线与曝光。下一帧生效；不会重建管线。
+    pub fn set_tonemap(&mut self, tonemap: Tonemap) {
+        self.tonemap = tonemap;
+        self.tonemap_pass.write(self.gpu.queue(), tonemap);
+    }
+
+    pub fn tonemap(&self) -> Tonemap {
+        self.tonemap
+    }
+}
+
+/// 半精度浮点（IEEE 754 binary16）→ f32。
+///
+/// `Rgba16Float` 回读拿到的就是这些 16 位值；wgpu 没有现成的解码，这里手算。
+/// 场景里不会出现低于 f16 最小正规数的值，所以次正规只做近似处理。
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exponent = ((bits >> 10) & 0x1f) as i32;
+    let mantissa = (bits & 0x03ff) as f32;
+    let value = if exponent == 0 {
+        // 次正规与非零：按 2^-24 的步长解释。
+        mantissa * 2f32.powi(-24)
+    } else if exponent == 0x1f {
+        if mantissa == 0.0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15)
+    };
+    if sign != 0 {
+        -value
+    } else {
+        value
     }
 }

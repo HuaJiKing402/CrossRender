@@ -26,7 +26,7 @@ MMD（PMX / VMD）是第一个完整接入的格式与着色模型；它的专�
 | MSAA | ⚠️ | 场景目标按格式特性取 4x→2x→单采样；深度附件跟不上就整体退回 1。后处理仍未实现 |
 | 阴影图 | ⚠️ | 单级 1024 `Depth32Float`，比较采样 + 法线偏移，只有第一盏灯投影、只有不透明分组进阴影图；硬边、无 PCF、无级联 |
 | 受光着色（内核） | ✅ | 内置 `lit` 后端：半兰伯特 + 阴影图，环境光与方向光分开算，供内核自己验收阴影 |
-| 后处理 | ❌ | HDR 中间目标与 tonemap 未实现 |
+| 后处理 | ✅ | HDR 中间目标 `Rgba16Float` + tonemap pass（`None` / `Reinhard` / `ACES` + 曝光）；默认 `None`，与旧的 8 位直出画面等价 |
 | 多模型 / 多实例 | ✅ | `GpuMesh` 资源 + `Instance` 实例，每实例自带 model 矩阵；同模多实例共享几何 |
 | 场景图 / 父子层级 | ⚠️ | `node::NodeTree`：单次前向遍历算世界变换。只能往已有节点下挂新节点，不支持换父级 |
 | 光源列表 | ⚠️ | 最多 4 盏方向光；第一盏决定 toon 色阶轴与阴影方向，其余只叠颜色 |
@@ -112,7 +112,7 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | 任何 warning 即失败 |
 | 构建 | `cargo build --workspace` | — |
 | 分层约束 | `cargo tree -p renderer-core -e normal,dev,build` | 依赖图里出现 `mmd` 即失败 |
-| 内核测试 | `cargo test -p renderer-core` | 54 个测试 |
+| 内核测试 | `cargo test -p renderer-core` | 59 个测试 |
 | 插件测试 | `cargo test -p mmd` | 9 个测试 |
 | 多实例 | `cargo test -p renderer-core --test scene` | 加实例/加网格后画面必须多出内容，错下标必须报错，父节点移动必须带动子实例，视锥外实例必须被剔除且画面逐像素不变 |
 | 阴影图 | `cargo test -p renderer-core --test shadow` | 光源 pass 必须往深度图里写进纹素；受光后端画墙 + 立方体时，墙上至少 150 个像素要比"只有墙"暗 20 以上 |
@@ -180,7 +180,7 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 
 | crate | 职责 | 关键文件 |
 |---|---|---|
-| `renderer-core` | 平台无关内核：设备、surface、场景、管线、材质、pass、帧呈现 | `gpu.rs`、`scene.rs`、`renderer.rs`、`pass.rs`、`pipeline.rs`、`material.rs`、`renderer_helpers.rs` |
+| `renderer-core` | 平台无关内核：设备、surface、场景、管线、材质、pass、帧呈现 | `gpu.rs`、`scene.rs`、`renderer.rs`、`pass.rs`、`pipeline.rs`、`material.rs`、`frame.rs`、`tonemap.rs`、`renderer_helpers.rs` |
 | `mmd` | MMD 资源层：PMX / VMD 解析 + toon 着色后端 | `pmx.rs`、`vmd.rs`、`toon.rs` |
 | `app-desktop` | `winit` 窗口、输入、帧循环 | `main.rs` |
 | `app-web` | wasm32 + canvas | `lib.rs` |
@@ -198,16 +198,17 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 一帧的流程：
 
 1. **CPU 准备**：对每个实例——绑定了动画的采样姿态并算骨骼矩阵（622 骨约 40 KB）→ 写入该实例的每对象 uniform（MVP / model，相机位置与光照全帧共享）→ 透明分组跨实例按距相机的距离从远到近排一遍。
-2. **场景 pass**（颜色目标是离屏 `scene_color`，与 surface 同格式；开了 MSAA 时先画进多采样目标 `scene_msaa`，pass 结束后 resolve 到 `scene_color`）：
+2. **场景 pass**（颜色目标是离屏 HDR 目标 `Rgba16Float`；开了 MSAA 时先画进多采样附件，pass 结束后 resolve 成单采样浮点纹理）：
    - `depth-prepass`：只在场景存在描边材质时构建。写深度、不写颜色，`Less`。
    - `outline`：`cull Front`，只测不写深度。跳过半透明材质。
    - `opaque`：有 prepass 时只测不写；没有 prepass 时自己写深度（`Less`）。
    - `transparent`：`ALPHA_BLENDING`，按上一步排好的 (实例, 分组) 顺序绘制。
    - FPS 叠加：`glyphon`，在同一个 pass 末尾用 `depth Always` 绘制。
    每个实例绘制前换一次 group 0（它自己的 uniform 与骨骼）与顶点/索引绑定，材质分组仍按 group 1 逐段切换。
-3. **blit pass**：全屏三角形把 `scene_color` 搬到 surface，1:1 采样，视觉结果与直画表面一致。
+3. **tonemap pass**：全屏三角形把 HDR 目标映射进 8 位 sRGB 的呈现目标——曝光 × 曲线（`None` / `Reinhard` / `ACES`），线性→sRGB 的编码交给目标格式。
+4. **blit pass**：全屏三角形把呈现目标搬到 surface，1:1 采样，视觉结果与直画表面一致。
 
-有窗口与无头两条路径共用同一段场景编码：`prepare_frame`（FPS 文本、动画姿态、uniforms）→ `encode_scene` → 有 surface 时再 `encode_blit`。无头模式停在 `encode_scene`，颜色留在 `scene_color` 里等回读；`capture_png` 就是"渲染一帧 → 读回 → 写盘"。
+有窗口与无头两条路径共用同一段场景编码：`prepare_frame`（FPS 文本、动画姿态、uniforms、tonemap 参数）→ `encode_scene` → `encode_tonemap` → 有 surface 时再 `encode_blit`。无头模式停在 tonemap 之后的呈现目标上（`scene_color`），等回读；`capture_png` 就是"渲染一帧 → 读回 → 写盘"，`read_scene_rgba` 读呈现目标、`read_hdr_rgba` 读 tonemap 之前的浮点结果。
 
 pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`render_frame` 只做分发；新增一个 pass 是在计划里插一条，而不是改动帧函数内部。
 
@@ -249,12 +250,28 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 
 ---
 
+## 帧图与色调映射
+
+场景不再直接画到 surface 格式的 8 位目标，而是画进 `Rgba16Float` 中间目标：着色结果按真实辐射值保留，超过 1 的部分不再被截断。取显示值只有一处——`tonemap` pass，参数是一个 16 字节 uniform（曝光 + 模式），改参数不重建管线。
+
+| 模式 | 公式 | 用途 |
+|---|---|---|
+| `None`（默认） | `clamp(exposure * c, 0, 1)` | 与旧路径等价，toon 平涂不被压灰 |
+| `Reinhard` | `c / (1 + c)` | 单调、不过曝，但中高调整体压暗，红色会明显变闷 |
+| `ACES` | Narkowicz 2015 拟合 | 高光滚降更陡、暗部略抬，适合有强光斑的场景 |
+
+同一个 HDR 像素（线性 4.0）在三条曲线上的落点：`None` = 255、`ACES` ≈ 252、`Reinhard` ≈ 231（sRGB）。数值判据在 `tests/tonemap.rs`，三条都锁了理论值，且要求 `None ≥ ACES > Reinhard`。
+
+桌面端用环境变量切换：`CROSS_RENDER_TONEMAP=none|reinhard|aces`、`CROSS_RENDER_EXPOSURE=1.5`；默认是 `none` + 曝光 1.0，所以旧截图逐像素不变（黄金图实测平均差 0.00、0% 像素越界）。
+
+---
+
 ## 已知限制
 
 1. 动画速度是名义值的 2 倍，且不循环（`clip.sample(elapsed * 60.0)` 而 VMD 是 30 fps 语义）。
 2. 光照只有方向光，最多 4 盏（uniform 里的定长数组）；第 0 盏决定 toon 色阶轴、高光与阴影方向，其余只叠颜色，没有逐光衰减，也不投影。
 3. 阴影只有单级：1024 深度图、一盏灯、只覆盖不透明分组；硬边（比较采样线性过滤，无 PCF）、无级联、透明材质只采样不投影。toon 侧的阴影是整体乘在最终颜色上，不参与 ramp 取样坐标，所以观感是"压暗"而不是"落到影色端"。
-4. 颜色空间规则不统一：贴图按 sRGB 解码，材质色与顶点色当线性值直接用。
+4. 颜色空间规则仍不完整：贴图按 sRGB 解码、材质色与顶点色当线性值直接用；场景是线性 HDR（`Rgba16Float`），sRGB 编码只发生在 tonemap 的输出目标上，中间没有逐材质的色彩管理。
 5. 贴图无 mipmap、无压缩格式；14 张 800×800 在 debug 下启动约 9 秒。
 6. MSAA 只在场景目标上开（4x→2x→关，由颜色格式特性决定）；blit 到 surface 仍是单采样，不改变最终呈现的采样数。
 7. 每个实例一份 uniform buffer 与一个 group 0 绑定；实例上千时这部分开销随实例数线性增长，下一步是把每对象数据并进一张 storage buffer，用索引或动态 offset 取。
@@ -264,6 +281,8 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 11. 实例有父子节点层级、有整实例级的视锥剔除，但没有逐材质分组剔除、没有 LOD。`docs/` 部分滞后于代码。
 12. GPU 计时在本机（RX 5700 XT / Vulkan）读回恒为 0，接口对外报「不可用」；换设备或驱动才能拿到真实数字。
 13. 黄金图基线是本机生成的，跨驱动的容差（平均差 3）刻意放宽，因此它对 1~2 级的颜色偏移不敏感。
+14. 后处理只有 tonemap 一条：没有 bloom、没有 FXAA/TAA、没有调色；HDR 目标固定 `Rgba16Float`，不按设备能力降级，也不做 HDR 显示器输出（present 仍是 sRGB 8 位）。
+15. 场景管线的颜色格式固定为 `Rgba16Float`，所以 MSAA 级别取决于该格式的采样支持，而不是 surface 格式的支持情况。
 
 ---
 
@@ -274,7 +293,7 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 | M0 | v0.8.0 | 可验证性 | 离屏读回、黄金图回归、`check` 脚本、GPU 计时 | **完成**（tag `v0.8.0`） |
 | M1 | v0.9.0 | 内核与资源分层 | `GpuContext`、统一贴图表、`ShadingData::Toon`、骨骼精简、多网格/场景实例 | **完成**（tag `v0.9.0`） |
 | M2 | v0.10.0 | MMD 插件化 | 导入器注册表、材质多 pass、着色扩展点、toon 整体下沉 mmd | **完成**（tag `v0.10.0`） |
-| M2.5 | — | 帧图与后处理 | 颜色目标参数化、多 pass、HDR 中间目标与 tonemap | 进行中：目标参数化已完成，tonemap 未开始 |
+| M2.5 | — | 帧图与后处理 | 颜色目标参数化、多 pass、HDR 中间目标与 tonemap | **完成**（无 tag）：颜色目标参数化、tonemap 作为真实第二条全屏 pass、三条曲线 + 曝光 |
 | M3 | v0.11.0 | 场景与光照 | 节点树、光源列表、视锥剔除、shadow map、材质变体 | 进行中：五项均已落地（阴影为单级硬边，内核 `lit` 后端自验收；材质变体只做剔除分流，未做绕序归一） |
 | M4 | v0.12.0 | 资产与动画 | 异步加载、mipmap、压缩纹理、动画修正 | 未开始 |
 | M5 | v1.0.0 | 平台与发布 | 多平台验证、文档重写、版本与性能基线 | 未开始 |

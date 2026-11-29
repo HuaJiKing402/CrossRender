@@ -22,6 +22,7 @@ mod scene;
 pub mod shading;
 mod shadow;
 pub mod skinning;
+mod tonemap;
 
 pub use camera::OrbitCamera;
 pub use capture::FrameImage;
@@ -35,3 +36,4 @@ pub use shading::{ShadingBackend, ShadingData, ShadingRegistry, Unlit, UnlitBack
 pub use model::Cull;
 pub use renderer::Renderer;
 pub use scene::{Light, MAX_LIGHTS};
+pub use tonemap::{Tonemap, TonemapMode};

@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use mmd::vmd;
-use renderer_core::{backend, import, model, Renderer, ShadingRegistry};
+use renderer_core::{backend, import, model, Renderer, ShadingRegistry, Tonemap, TonemapMode};
 use ui::{
     AnimationPanelData, DiagnosticsCollector, EguiOverlay, InputRouter, Lang, ModelPanelData,
     UiAction,
@@ -265,6 +265,34 @@ impl ApplicationHandler for App {
 
         // MMD 的方向光约定：diffuse 先乘 0.6 再与 ambient 相加，避免亮面被 clamp。
         renderer.set_light([0.6, 0.6, 0.6, 1.0]);
+
+        // 色调映射：默认是 `None`（只截断），与旧画面一致；要比较曲线就设
+        // CROSS_RENDER_TONEMAP=none|reinhard|aces，配上 CROSS_RENDER_EXPOSURE。
+        let mode = match env::var("CROSS_RENDER_TONEMAP")
+            .ok()
+            .and_then(|name| TonemapMode::from_name(&name))
+        {
+            Some(mode) => mode,
+            None => {
+                if let Ok(name) = env::var("CROSS_RENDER_TONEMAP") {
+                    eprintln!("unknown CROSS_RENDER_TONEMAP={name}, using none");
+                }
+                TonemapMode::None
+            }
+        };
+        let exposure = env::var("CROSS_RENDER_EXPOSURE")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let tonemap = Tonemap { mode, exposure };
+        renderer.set_tonemap(tonemap);
+        if tonemap != Tonemap::default() {
+            println!(
+                "Tonemap: {} exposure {:.2}",
+                tonemap.mode.name(),
+                tonemap.exposure
+            );
+        }
 
         let mut animation_panel = None;
         if let Some(path) = &self.vmd_path {

@@ -9,6 +9,9 @@ use crate::model::{MaterialGroup, MeshVertex};
 
 pub(crate) const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 
+/// 场景的 HDR 中间目标格式：16 位浮点，能存超过 1 的辐射值，也可过滤采样。
+pub(crate) const HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
 const BLIT_SOURCE: &str = include_str!("shaders/blit.wgsl");
 
 /// blit 的贴图绑定：group 0 只有一张离屏颜色 + 一个采样器，与场景的
