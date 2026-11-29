@@ -4,7 +4,9 @@ struct Uniforms {
     camera_position: vec4<f32>,
     view_rotation: mat4x4<f32>,
     // 与其它着色后端共用的 uniform 布局；unlit 不读取光照。
-    light: vec4<f32>,
+    light_directions: array<vec4<f32>, 4>,
+    light_colors: array<vec4<f32>, 4>,
+    light_count: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;

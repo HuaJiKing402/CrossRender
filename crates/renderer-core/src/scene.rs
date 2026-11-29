@@ -23,9 +23,93 @@ use crate::{
     skinning::{compute_bone_matrices, Pose},
 };
 
-/// 传给 shader 的全局 uniform（208 B），与各着色后端的 uniform 布局一一对应。
+/// 一次绘制能带的最大光源数。uniform 里按定长数组上传，超出的灯直接丢掉。
+pub(crate) const MAX_LIGHTS: usize = 4;
+
+/// 场景里的一盏方向光。
 ///
-/// `mvp` 与 `model` 是每对象量，其余三项全帧共享；两者放在同一个 buffer 里，
+/// 方向是"从表面指向光源"，世界空间；不用自己归一化，写 uniform 时统一处理。
+/// 颜色已经把强度折进去了（`color * intensity` 的结果），与旧版的 `light.rgb` 同义。
+#[derive(Clone, Copy, Debug)]
+pub struct Light {
+    pub direction: Vec3,
+    pub color: Vec3,
+}
+
+/// 旧版单灯语义下的照亮方向，和 `toon.wgsl` 里写死的那个一致，
+/// 单灯场景换成光源列表后画面不变。
+pub(crate) const LEGACY_LIGHT_DIRECTION: Vec3 = Vec3::new(0.4, 0.8, 1.0);
+
+impl Light {
+    pub fn new(direction: Vec3, color: Vec3) -> Self {
+        Self { direction, color }
+    }
+
+    /// 归一化后的方向；零向量退回旧版方向，免得 shader 里除以零。
+    pub(crate) fn normalized_direction(self) -> Vec3 {
+        if self.direction.length_squared() > f32::EPSILON {
+            self.direction.normalize()
+        } else {
+            LEGACY_LIGHT_DIRECTION.normalize()
+        }
+    }
+}
+
+/// 传给 shader 的灯光数组：方向（xyz）、颜色（rgb）、盏数。
+#[derive(Clone, Copy)]
+pub(crate) struct Lighting {
+    pub directions: [[f32; 4]; MAX_LIGHTS],
+    pub colors: [[f32; 4]; MAX_LIGHTS],
+    pub count: u32,
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Self::single(LEGACY_LIGHT_DIRECTION, Vec3::ONE)
+    }
+}
+
+impl Lighting {
+    /// 只有一盏灯时的打包结果。
+    pub(crate) fn single(direction: Vec3, color: Vec3) -> Self {
+        let mut lighting = Self {
+            directions: [[0.0; 4]; MAX_LIGHTS],
+            colors: [[0.0; 4]; MAX_LIGHTS],
+            count: 0,
+        };
+        lighting.push(Light::new(direction, color));
+        lighting
+    }
+
+    /// 往数组里塞一盏灯；满了就忽略。
+    pub(crate) fn push(&mut self, light: Light) {
+        let index = self.count as usize;
+        if index >= MAX_LIGHTS {
+            return;
+        }
+        let direction = light.normalized_direction();
+        self.directions[index] = [direction.x, direction.y, direction.z, 0.0];
+        self.colors[index] = [light.color.x, light.color.y, light.color.z, 1.0];
+        self.count += 1;
+    }
+
+    /// 由一盏盏灯打包成 uniform 数组。
+    pub(crate) fn from_lights(lights: &[Light]) -> Self {
+        let mut lighting = Self {
+            directions: [[0.0; 4]; MAX_LIGHTS],
+            colors: [[0.0; 4]; MAX_LIGHTS],
+            count: 0,
+        };
+        for light in lights {
+            lighting.push(*light);
+        }
+        lighting
+    }
+}
+
+/// 传给 shader 的全局 uniform（352 B），与各着色后端的 uniform 布局一一对应。
+///
+/// `mvp` 与 `model` 是每对象量，其余字段全帧共享；两者放在同一个 buffer 里，
 /// 是因为第一版多实例先按对象各建一份 uniform，等对象数上来再拆成
 /// "帧常量 + 对象索引"两张 buffer。
 #[repr(C)]
@@ -36,8 +120,12 @@ struct Uniforms {
     camera_position: [f32; 4],
     /// 只有做环境反射的着色后端读取（球面贴图需要在相机空间算反射）。
     view_rotation: [[f32; 4]; 4],
-    /// 方向光颜色 × 强度；rgb 参与漫反射，a 预留。
-    light: [f32; 4],
+    /// 每盏灯的方向（xyz），w 留空。
+    light_directions: [[f32; 4]; MAX_LIGHTS],
+    /// 每盏灯的颜色 × 强度（rgb），a 固定 1。
+    light_colors: [[f32; 4]; MAX_LIGHTS],
+    /// x 是实际有效的盏数；其余分量留空。
+    light_count: [u32; 4],
 }
 
 /// 全帧共享的那部分帧状态：相机位置、视图旋转、光照。
@@ -45,7 +133,7 @@ struct Uniforms {
 pub(crate) struct FrameUniforms {
     pub camera_position: [f32; 4],
     pub view_rotation: [[f32; 4]; 4],
-    pub light: [f32; 4],
+    pub lighting: Lighting,
 }
 
 fn matrices_to_floats(matrices: &[Mat4]) -> Vec<f32> {
@@ -333,7 +421,9 @@ impl Instance {
             model: self.transform.to_cols_array_2d(),
             camera_position: frame.camera_position,
             view_rotation: frame.view_rotation,
-            light: frame.light,
+            light_directions: frame.lighting.directions,
+            light_colors: frame.lighting.colors,
+            light_count: [frame.lighting.count, 0, 0, 0],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -397,4 +487,40 @@ pub(crate) fn validate_mesh(mesh: &Mesh) -> Result<()> {
         return Err(anyhow!("mesh has no indices"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_light_matches_legacy_packing() {
+        let lighting = Lighting::single(LEGACY_LIGHT_DIRECTION, Vec3::new(0.6, 0.6, 0.6));
+        assert_eq!(lighting.count, 1);
+        assert_eq!(lighting.colors[0], [0.6, 0.6, 0.6, 1.0]);
+        let expected = LEGACY_LIGHT_DIRECTION.normalize();
+        assert_eq!(
+            lighting.directions[0],
+            [expected.x, expected.y, expected.z, 0.0]
+        );
+    }
+
+    #[test]
+    fn lights_cap_at_four() {
+        let lights: Vec<Light> = (0..6)
+            .map(|index| Light::new(Vec3::Z, Vec3::splat(index as f32)))
+            .collect();
+        let lighting = Lighting::from_lights(&lights);
+        assert_eq!(lighting.count, MAX_LIGHTS as u32);
+        assert_eq!(lighting.colors[3], [3.0, 3.0, 3.0, 1.0]);
+    }
+
+    #[test]
+    fn zero_direction_falls_back_to_legacy() {
+        let light = Light::new(Vec3::ZERO, Vec3::ONE);
+        assert_eq!(
+            light.normalized_direction(),
+            LEGACY_LIGHT_DIRECTION.normalize()
+        );
+    }
 }

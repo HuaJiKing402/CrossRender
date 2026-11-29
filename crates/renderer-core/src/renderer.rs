@@ -1,7 +1,7 @@
 use std::{path::Path, time::Instant};
 
 use anyhow::{anyhow, Result};
-use glam::{Mat3, Mat4};
+use glam::{Mat3, Mat4, Vec3};
 
 use crate::{
     animation::AnimationClip,
@@ -16,7 +16,10 @@ use crate::{
     pass::{PassDraw, PassSet, ScenePasses},
     pipeline::{PipelineCache, PipelineKey, ShadingModel},
     renderer_helpers::{blit_bind_group_layout, create_blit_pipeline, create_depth_texture},
-    scene::{transparent_draw_order, validate_mesh, FrameUniforms, GpuMesh, Instance},
+    scene::{
+        transparent_draw_order, validate_mesh, FrameUniforms, GpuMesh, Instance, Light, Lighting,
+        LEGACY_LIGHT_DIRECTION,
+    },
     shading::ShadingRegistry,
     skinning::Pose,
 };
@@ -67,8 +70,9 @@ pub struct Renderer {
     material_layout: wgpu::BindGroupLayout,
     /// 着色后端注册表：决定有哪些 surface 管线与材质绑定。
     shading: ShadingRegistry,
-    /// 全帧共享的方向光颜色 × 强度（rgb），a 预留；资源层按自己的约定显式设置。
-    light: [f32; 4],
+    /// 场景里的方向光列表；第一盏决定 toon 色阶轴与高光方向，
+    /// 其余灯只叠加颜色（逐光色阶留给后续的光照模型）。
+    lights: Vec<Light>,
     /// 场景里的网格资源；实例按下标引用，同模多实例只上传一次几何。
     meshes: Vec<GpuMesh>,
     /// 场景里的实例；不透明分组按这个顺序画，透明分组另按距离排序。
@@ -465,7 +469,7 @@ impl Renderer {
             object_layout,
             material_layout,
             shading,
-            light: [1.0, 1.0, 1.0, 1.0],
+            lights: vec![Light::new(LEGACY_LIGHT_DIRECTION, Vec3::ONE)],
             meshes: vec![first_mesh],
             instances: vec![first_instance],
             nodes,
@@ -598,12 +602,26 @@ impl Renderer {
         self.instances.len()
     }
 
-    /// 设置全帧共享的方向光（rgb × 强度，a 预留）；下一帧生效。
+    /// 设置单盏方向光（rgb × 强度，a 忽略）；下一帧生效。
     ///
-    /// 内核默认是中性白光；资源层按自己的光照约定调用，例如 MMD 用
-    /// `[0.6, 0.6, 0.6, 1.0]` 压暗 diffuse 以免亮面被 clamp。
+    /// 旧接口，等价于 `set_lights` 只给一盏灯，方向沿用旧版默认。
     pub fn set_light(&mut self, light: [f32; 4]) {
-        self.light = light;
+        self.lights = vec![Light::new(
+            LEGACY_LIGHT_DIRECTION,
+            Vec3::new(light[0], light[1], light[2]),
+        )];
+    }
+
+    /// 设置整份光源列表；超过 4 盏的部分会被丢掉。
+    ///
+    /// 第一盏是主光：它决定 toon 色阶轴与高光方向；其余灯只叠颜色。
+    pub fn set_lights(&mut self, lights: Vec<Light>) {
+        self.lights = lights;
+    }
+
+    /// 当前光源列表。
+    pub fn lights(&self) -> &[Light] {
+        &self.lights
     }
 
     /// 改一个实例的变换（写的是它所在节点的局部变换）；下一帧生效。
@@ -740,7 +758,7 @@ impl Renderer {
         let frame = FrameUniforms {
             camera_position: [eye.x, eye.y, eye.z, 1.0],
             view_rotation: Mat4::from_mat3(Mat3::from_mat4(self.camera.view())).to_cols_array_2d(),
-            light: self.light,
+            lighting: Lighting::from_lights(&self.lights),
         };
 
         let queue = self.gpu.queue();

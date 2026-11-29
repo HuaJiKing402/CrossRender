@@ -1,9 +1,16 @@
+const MAX_LIGHTS: u32 = 4u;
+
 struct Uniforms {
     mvp: mat4x4<f32>,
     model: mat4x4<f32>,
     camera_position: vec4<f32>,
     view_rotation: mat4x4<f32>,
-    light: vec4<f32>,
+    // 每盏灯的方向（xyz），由 CPU 端归一化后写入。
+    light_directions: array<vec4<f32>, 4>,
+    // 每盏灯的颜色 × 强度（rgb）。
+    light_colors: array<vec4<f32>, 4>,
+    // x 是有效盏数。
+    light_count: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -94,7 +101,8 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let normal = safe_normalize(input.normal);
-    let light_direction = normalize(vec3<f32>(0.4, 0.8, 1.0));
+    // 主光（第 0 盏）决定色阶轴与高光方向；其余灯只贡献颜色。
+    let light_direction = safe_normalize(uniforms.light_directions[0].xyz);
     let view_direction = normalize(uniforms.camera_position.xyz - input.world_position);
     // 半兰伯特：把 dot 从 [-1,1] 映射到 [0,1]，让掠射面仍落在线性渐变里，
     // 而不是背光侧一律 clamp 到 0（那样整片背光会塌成同一个色阶）。
@@ -119,13 +127,27 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
+    let count = min(uniforms.light_count.x, MAX_LIGHTS);
+    // 逐盏叠颜色。这里手写展开而不用循环下标：uniform 数组用非常量下标
+    // 在部分后端上会被拒，四盏上限写死反而更稳。
+    var light_color = uniforms.light_colors[0].rgb;
+    if (count > 1u) {
+        light_color = light_color + uniforms.light_colors[1].rgb;
+    }
+    if (count > 2u) {
+        light_color = light_color + uniforms.light_colors[2].rgb;
+    }
+    if (count > 3u) {
+        light_color = light_color + uniforms.light_colors[3].rgb;
+    }
+
     // MMD 的像素合成：贴图 × (diffuse × 光强 + ambient) × toon ramp。
     // diffuse 先乘方向光强度（原生默认约 0.6），再与 ambient 相加；
     // 少了光强这一项，diffuse(1.0) + ambient(0.5) 会超过 1，亮面被 clamp 削平、
     // toon 的阴影乘数也被顶到 1 附近，画面就成了一片死平。
     // shade (N·L) 只用于生成 ramp 采样坐标，不再单独乘 diffuse，否则暗部被压暗两次。
     let base = input.color * texel.rgb
-        * (material.diffuse.rgb * uniforms.light.rgb + material.ambient.rgb);
+        * (material.diffuse.rgb * light_color + material.ambient.rgb);
     var color = base * toon;
     // specular_strength 在 PMX 里是高光指数；0 表示关闭高光。
     // 直接 clamp 到 1 会把"关闭"变成一层铺满整个表面的宽高光，所以先门控。
