@@ -11,7 +11,8 @@ use anyhow::{Context, Result};
 use mmd::vmd;
 use renderer_core::{backend, import, model, Renderer, ShadingRegistry};
 use ui::{
-    AnimationPanelData, DiagnosticsCollector, EguiOverlay, InputRouter, ModelPanelData, UiAction,
+    AnimationPanelData, DiagnosticsCollector, EguiOverlay, InputRouter, Lang, ModelPanelData,
+    UiAction,
 };
 use winit::{
     application::ApplicationHandler,
@@ -86,6 +87,8 @@ impl App {
                 }
             }
             UiAction::SetVisible(visible) => self.ui_visible = visible,
+            // 语言切换由 EguiOverlay 自己处理，不会出现在这里的待办队列。
+            UiAction::SetLanguage(_) => {}
         }
         Ok(())
     }
@@ -295,10 +298,14 @@ impl ApplicationHandler for App {
                 renderer.gpu(),
                 renderer.target_format(),
                 font_path.as_deref(),
+                Lang::from_env(),
             );
             let diagnostics =
                 DiagnosticsCollector::new(&renderer, &window, model_panel, animation_panel);
-            println!("Overlay: egui diagnostics (F1 toggle, F8 GPU timing)");
+            println!(
+                "Overlay: egui diagnostics (language={}, F1 toggle, F8 GPU timing)",
+                ui.lang().tag()
+            );
             (Some(ui), Some(diagnostics))
         } else {
             if env::var("CROSS_RENDER_FPS").ok().as_deref() != Some("0") {

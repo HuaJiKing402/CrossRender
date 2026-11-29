@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{path::Path, path::PathBuf};
 
 use anyhow::{anyhow, Result};
 use renderer_core::{GpuContext, PresentFrame, PresentOverlay};
@@ -6,6 +6,7 @@ use winit::{event::WindowEvent, window::Window};
 
 use super::{
     diagnostics::DiagnosticsSnapshot,
+    i18n::Lang,
     panel::{self, UiAction},
 };
 
@@ -14,7 +15,7 @@ pub struct EguiOverlay {
     state: egui_winit::State,
     renderer: egui_wgpu::Renderer,
     prepared: Option<PreparedFrame>,
-    chinese: bool,
+    lang: Lang,
 }
 
 struct PreparedFrame {
@@ -29,6 +30,7 @@ impl EguiOverlay {
         gpu: &GpuContext,
         format: wgpu::TextureFormat,
         font_path: Option<&Path>,
+        lang: Lang,
     ) -> Self {
         let context = egui::Context::default();
         context.set_visuals(egui::Visuals::dark());
@@ -36,7 +38,14 @@ impl EguiOverlay {
             style.spacing.item_spacing = egui::vec2(8.0, 8.0);
             style.spacing.button_padding = egui::vec2(12.0, 6.0);
         });
-        let chinese = install_custom_font(&context, font_path);
+        // 中文界面需要真实字形；找不到中文字体就退回英文，避免显示方框。
+        let cjk_font = install_ui_font(&context, font_path);
+        let lang = if lang == Lang::Zh && !cjk_font {
+            log::warn!("no CJK font available; falling back to the English UI");
+            Lang::En
+        } else {
+            lang
+        };
         let state = egui_winit::State::new(
             context.clone(),
             egui::ViewportId::ROOT,
@@ -59,8 +68,12 @@ impl EguiOverlay {
             state,
             renderer,
             prepared: None,
-            chinese,
+            lang,
         }
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
     }
 
     /// 返回 true 表示事件属于可见 GUI，不再路由给场景相机。
@@ -79,7 +92,18 @@ impl EguiOverlay {
         let input = self.state.take_egui_input(window);
         let mut actions = Vec::new();
         let output = self.context.run_ui(input, |root| {
-            actions = panel::show(root, snapshot, visible, self.chinese);
+            actions = panel::show(root, snapshot, self.lang, visible);
+        });
+        // 语言切换由 GUI 自己消化：下一帧按新语言重排，不需要重建上下文。
+        actions.retain(|action| match action {
+            UiAction::SetLanguage(lang) => {
+                if *lang != self.lang {
+                    self.lang = *lang;
+                    self.context.request_repaint();
+                }
+                false
+            }
+            _ => true,
         });
         self.state
             .handle_platform_output(window, output.platform_output);
@@ -176,41 +200,132 @@ impl PresentOverlay for EguiOverlay {
     }
 }
 
-fn install_custom_font(context: &egui::Context, path: Option<&Path>) -> bool {
-    let Some(path) = path else {
-        return false;
-    };
+/// 优先使用显式配置的字体，其次按平台探测系统中文字体。
+/// 返回 true 表示已装入一个可显示中文的字形集。
+fn install_ui_font(context: &egui::Context, configured: Option<&Path>) -> bool {
+    if let Some(path) = configured {
+        match load_font_bytes(path) {
+            Some(bytes) => {
+                install_font(context, bytes);
+                log::info!("loaded UI font {}", path.display());
+                return true;
+            }
+            None => log::warn!(
+                "FONT_PATH is not a readable TTF/OTF/TTC font: {}; probing system fonts",
+                path.display()
+            ),
+        }
+    }
+
+    for candidate in system_cjk_fonts() {
+        if let Some(bytes) = load_font_bytes(&candidate) {
+            install_font(context, bytes);
+            log::info!("loaded system UI font {}", candidate.display());
+            return true;
+        }
+    }
+    false
+}
+
+fn install_font(context: &egui::Context, bytes: Vec<u8>) {
+    // 作为回退字体接入：拉丁字符仍用 egui 自带字体，缺字时才落到中文字体。
+    context.add_font(egui::FontInsert::new(
+        "cross-render-ui",
+        egui::FontData::from_owned(bytes),
+        vec![
+            egui::InsertFontFamily {
+                family: egui::FontFamily::Proportional,
+                priority: egui::FontPriority::Lowest,
+            },
+            egui::InsertFontFamily {
+                family: egui::FontFamily::Monospace,
+                priority: egui::FontPriority::Lowest,
+            },
+        ],
+    ));
+}
+
+/// 读取并做一次头部校验，避免把非字体文件交给 epaint 触发解析失败。
+fn load_font_bytes(path: &Path) -> Option<Vec<u8>> {
     let supported = path
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("ttf") || extension.eq_ignore_ascii_case("otf")
+            extension.eq_ignore_ascii_case("ttf")
+                || extension.eq_ignore_ascii_case("otf")
+                || extension.eq_ignore_ascii_case("ttc")
         });
     if !supported {
-        log::warn!("egui font must be TTF/OTF: {}", path.display());
-        return false;
+        return None;
     }
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "cross-render-ui".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .insert(0, "cross-render-ui".to_owned());
-            }
-            context.set_fonts(fonts);
-            log::info!("loaded egui font {}", path.display());
-            true
+    let bytes = std::fs::read(path).ok()?;
+    looks_like_font(&bytes).then_some(bytes)
+}
+
+fn looks_like_font(bytes: &[u8]) -> bool {
+    matches!(
+        bytes.get(0..4),
+        Some(b"ttcf" | b"OTTO" | b"true" | b"typ1" | [0x00, 0x01, 0x00, 0x00])
+    )
+}
+
+fn system_cjk_fonts() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        let fonts_dir = std::env::var_os("WINDIR")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+            .join("Fonts");
+        for name in [
+            "msyh.ttc",
+            "msyh.ttf",
+            "simhei.ttf",
+            "simsun.ttc",
+            "Deng.ttf",
+            "NotoSansCJKsc-Regular.otf",
+        ] {
+            candidates.push(fonts_dir.join(name));
         }
-        Err(error) => {
-            log::warn!("failed to read egui font {}: {error}", path.display());
-            false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/System/Library/Fonts/PingFang.ttc"));
+        candidates.push(PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"));
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        for path in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+        ] {
+            candidates.push(PathBuf::from(path));
         }
+    }
+
+    candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_font;
+
+    #[test]
+    fn accepts_true_type_and_collection_headers() {
+        assert!(looks_like_font(b"ttcf\x00\x01"));
+        assert!(looks_like_font(&[0x00, 0x01, 0x00, 0x00, 0x00]));
+        assert!(looks_like_font(b"OTTO\x00\x00"));
+        assert!(looks_like_font(b"true\x00\x00"));
+    }
+
+    #[test]
+    fn rejects_non_font_data() {
+        assert!(!looks_like_font(b"<html>"));
+        assert!(!looks_like_font(&[0xFF; 8]));
+        assert!(!looks_like_font(b""));
     }
 }
