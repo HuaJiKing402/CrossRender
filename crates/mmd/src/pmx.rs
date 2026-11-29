@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use renderer_core::import::ModelImporter;
-use renderer_core::model::{Bone, MaterialGroup, MaterialProfile, Mesh, MeshVertex, OutlineStyle};
+use renderer_core::model::{
+    Bone, Cull, MaterialGroup, MaterialProfile, Mesh, MeshVertex, OutlineStyle,
+};
 
 use crate::toon::{RampSlot, SphereMap, SphereMode, ToonParams, BUILTIN_RAMP_COUNT};
 
@@ -334,11 +336,17 @@ pub fn load_pmx(bytes: &[u8], name: &str) -> Result<Mesh> {
             specular,
             specular_strength,
             texture_index: usize::try_from(texture_index).ok(),
-            // PMX 的描边开关是 flags & 0x10；其余标志位（双面等）暂未使用。
+            // PMX 的描边开关是 flags & 0x10；0x01 是双面标记（薄片、裙摆、发卡）。
+            // 双面材质不剔除背面，也不再画描边壳——壳的"外扩 + 只留背面"对薄片不成立。
             outline: (flags & 0x10 != 0).then_some(OutlineStyle {
                 color: edge_color,
                 scale: edge_scale,
             }),
+            cull: if flags & 0x01 != 0 {
+                Cull::None
+            } else {
+                Cull::Back
+            },
             shading: Some(Box::new(toon_params(
                 toon_reference,
                 toon_index,

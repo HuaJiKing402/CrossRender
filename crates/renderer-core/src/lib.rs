@@ -32,5 +32,6 @@ pub use present::{PresentFrame, PresentOverlay};
 pub use lit::{apply_lit, Lit, LitBackend};
 pub use shading::{ShadingBackend, ShadingData, ShadingRegistry, Unlit, UnlitBackend};
 
+pub use model::Cull;
 pub use renderer::Renderer;
 pub use scene::{Light, MAX_LIGHTS};

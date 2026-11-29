@@ -31,6 +31,7 @@ MMD（PMX / VMD）是第一个完整接入的格式与着色模型；它的专�
 | 场景图 / 父子层级 | ⚠️ | `node::NodeTree`：单次前向遍历算世界变换。只能往已有节点下挂新节点，不支持换父级 |
 | 光源列表 | ⚠️ | 最多 4 盏方向光；第一盏决定 toon 色阶轴与阴影方向，其余只叠颜色 |
 | 视锥剔除 | ✅ | 实例 AABB × 6 个视锥平面；透明分组复用同一份可见性结果 |
+| 材质变体 | ✅ | 逐材质 `Cull`：`None`（双面）/ `Back`（闭合网格）。PMX 按 `flags & 0x01` 分流，双面材质同时不画描边壳 |
 | 无头渲染 | ✅ | `Renderer::new_headless` + `render_offscreen`，不需要窗口与交换链 |
 | 画面读回 / 截图 | ✅ | `read_scene_rgba` 返回 RGBA8，`capture_png` 直接落盘 |
 | 画面回归测试 | ✅ | `tests/golden.rs`，基线图在 `tests/golden/` |
@@ -111,7 +112,7 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | 任何 warning 即失败 |
 | 构建 | `cargo build --workspace` | — |
 | 分层约束 | `cargo tree -p renderer-core -e normal,dev,build` | 依赖图里出现 `mmd` 即失败 |
-| 内核测试 | `cargo test -p renderer-core` | 53 个测试 |
+| 内核测试 | `cargo test -p renderer-core` | 54 个测试 |
 | 插件测试 | `cargo test -p mmd` | 9 个测试 |
 | 多实例 | `cargo test -p renderer-core --test scene` | 加实例/加网格后画面必须多出内容，错下标必须报错，父节点移动必须带动子实例，视锥外实例必须被剔除且画面逐像素不变 |
 | 阴影图 | `cargo test -p renderer-core --test shadow` | 光源 pass 必须往深度图里写进纹素；受光后端画墙 + 立方体时，墙上至少 150 个像素要比"只有墙"暗 20 以上 |
@@ -244,6 +245,8 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 
 **描边**：沿蒙皮后的法线外扩出壳，宽度 = `0.012 × 材质 edge_scale`（CPU 侧算好绝对值），`cull Front` 只留背面壳，深度由 prepass 提供。
 
+**材质变体**：`MaterialProfile.cull` 只有两态——`None` 双面、`Back` 剔除背面，默认 `None`（改默认会静默改变历史画面）。`ScenePasses` 为「每个后端 × 两种剔除」预建管线，绘制时按 `mesh.material_cull(group.material_index)` 现取，换材质只换管线、不重建。PMX 的 `flags & 0x01` 翻成 `Cull::None`，其余为 `Cull::Back`；双面材质同时不生成描边壳——“外扩 + 只留背面”对没有体积的薄片不成立，壳会盖在片上变成一团黑。
+
 ---
 
 ## 已知限制
@@ -256,7 +259,7 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 6. MSAA 只在场景目标上开（4x→2x→关，由颜色格式特性决定）；blit 到 surface 仍是单采样，不改变最终呈现的采样数。
 7. 每个实例一份 uniform buffer 与一个 group 0 绑定；实例上千时这部分开销随实例数线性增长，下一步是把每对象数据并进一张 storage buffer，用索引或动态 offset 取。
 8. 每个材质一个 uniform buffer 与一个 bind group，材质数量上升后绑定开销线性增长。
-9. `cull Front` 对 PMX 双面薄片（`flags & 0x01`）无效，需要按材质分流管线。
+9. 剔除是逐材质的二值开关，没有逐三角形的绕序归一。实测本机 PMX 模型 54 个材质、85907 个三角形里 413 个（0.5%）三角形几何法线与顶点法线反向，单材质最高 95.6% 同向；这些“孤立反三角”在 `Cull::Back` 下会被剔除，薄片材质靠 `flags & 0x01` 走 `Cull::None` 兜住，但导入器不保证任意 PMX 的绕序都与 CCW 约定一致。
 10. Web / Android / iOS 均未在本机验证。
 11. 实例有父子节点层级、有整实例级的视锥剔除，但没有逐材质分组剔除、没有 LOD。`docs/` 部分滞后于代码。
 12. GPU 计时在本机（RX 5700 XT / Vulkan）读回恒为 0，接口对外报「不可用」；换设备或驱动才能拿到真实数字。
@@ -272,7 +275,7 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 | M1 | v0.9.0 | 内核与资源分层 | `GpuContext`、统一贴图表、`ShadingData::Toon`、骨骼精简、多网格/场景实例 | **完成**（tag `v0.9.0`） |
 | M2 | v0.10.0 | MMD 插件化 | 导入器注册表、材质多 pass、着色扩展点、toon 整体下沉 mmd | **完成**（tag `v0.10.0`） |
 | M2.5 | — | 帧图与后处理 | 颜色目标参数化、多 pass、HDR 中间目标与 tonemap | 进行中：目标参数化已完成，tonemap 未开始 |
-| M3 | v0.11.0 | 场景与光照 | 节点树、光源列表、视锥剔除、shadow map、材质变体 | 进行中：前四项已完成（阴影为单级硬边，内核 `lit` 后端自验收），材质变体未开始 |
+| M3 | v0.11.0 | 场景与光照 | 节点树、光源列表、视锥剔除、shadow map、材质变体 | 进行中：五项均已落地（阴影为单级硬边，内核 `lit` 后端自验收；材质变体只做剔除分流，未做绕序归一） |
 | M4 | v0.12.0 | 资产与动画 | 异步加载、mipmap、压缩纹理、动画修正 | 未开始 |
 | M5 | v1.0.0 | 平台与发布 | 多平台验证、文档重写、版本与性能基线 | 未开始 |
 

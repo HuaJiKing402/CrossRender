@@ -997,6 +997,7 @@ impl Renderer {
                                 shading: ShadingModel::Surface(
                                     mesh.material_backend(group.material_index),
                                 ),
+                                cull: mesh.material_cull(group.material_index),
                                 ..scene_pass.pipeline
                             }));
                             mesh.draw_group(&mut pass, group);
@@ -1025,6 +1026,7 @@ impl Renderer {
                             shading: ShadingModel::Surface(
                                 mesh.material_backend(group.material_index),
                             ),
+                            cull: mesh.material_cull(group.material_index),
                             ..scene_pass.pipeline
                         }));
                         mesh.draw_group(&mut pass, group);

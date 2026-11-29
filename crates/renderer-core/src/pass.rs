@@ -104,14 +104,18 @@ impl ScenePasses {
                     draw: pass.draw,
                 }],
                 PassDraw::OpaqueGroups | PassDraw::TransparentGroupsOrdered => {
-                    // surface 类 pass 的 `pipeline` 只存 blend/depth/cull/color_write 模板，
-                    // shading 字段由绘制时按组替换；这里先把每个后端的对应管线都备好。
+                    // surface 类 pass 的 `pipeline` 只存 blend/depth/color_write 模板，
+                    // shading 与 cull 两个维度由绘制时按材质替换；这里把"每个后端 ×
+                    // 每种剔除方式"的管线都备好——材质变体的代价就是组合数翻倍。
                     for backend in registry.iter() {
-                        let key = PipelineKey {
-                            shading: ShadingModel::Surface(backend.name()),
-                            ..pass.pipeline
-                        };
-                        cache.ensure(device, layouts.surface, format, samples, key);
+                        for cull in [CullMode::None, CullMode::Back] {
+                            let key = PipelineKey {
+                                shading: ShadingModel::Surface(backend.name()),
+                                cull,
+                                ..pass.pipeline
+                            };
+                            cache.ensure(device, layouts.surface, format, samples, key);
+                        }
                     }
                     vec![ScenePass {
                         label: pass.label,

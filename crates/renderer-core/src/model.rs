@@ -59,6 +59,20 @@ pub struct MaterialUniform {
     pub specular: [f32; 4],
 }
 
+/// 背面剔除方式。
+///
+/// 这是"材质变体"的第一维：闭合网格应该剔除背面，薄片/纸片（PMX 的双面标记、
+/// 头发卡、裙摆）必须双面。默认保持 `None`——历史上所有管线都不剔除，改默认值
+/// 会静默改变既有画面；需要剔除的材质自己声明。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cull {
+    /// 双面：背面也画。薄片材质的正确选择。
+    #[default]
+    None,
+    /// 剔除背面：闭合网格。
+    Back,
+}
+
 /// 通用材质：与模型格式无关的字段 + 一个着色模型扩展槽。
 #[derive(Debug)]
 pub struct MaterialProfile {
@@ -69,6 +83,8 @@ pub struct MaterialProfile {
     pub specular_strength: f32,
     pub texture_index: Option<usize>,
     pub outline: Option<OutlineStyle>,
+    /// 背面剔除方式；见 [`Cull`]。
+    pub cull: Cull,
     /// 着色参数（trait object）；`None` 等价于无光照。
     pub shading: Option<Box<dyn ShadingData>>,
 }
@@ -83,6 +99,7 @@ impl Clone for MaterialProfile {
             specular_strength: self.specular_strength,
             texture_index: self.texture_index,
             outline: self.outline.clone(),
+            cull: self.cull,
             shading: self.shading.as_ref().map(|shading| shading.clone_box()),
         }
     }
@@ -99,6 +116,7 @@ impl MaterialProfile {
             specular_strength: 0.0,
             texture_index: None,
             outline: None,
+            cull: Cull::None,
             shading: Some(Box::new(Unlit)),
         }
     }

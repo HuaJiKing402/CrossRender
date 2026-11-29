@@ -19,6 +19,7 @@ use crate::{
     cull::Aabb,
     material::create_material_state,
     model::{texture::TextureTable, Bone, MaterialGroup, Mesh},
+    pipeline::CullMode,
     renderer_helpers::group_centers,
     shading::ShadingRegistry,
     skinning::{compute_bone_matrices, Pose},
@@ -165,6 +166,8 @@ pub(crate) struct GpuMesh {
     material_outline: Vec<bool>,
     /// 每个材质用的着色后端名，供绘制时按组挑管线。
     material_backend: Vec<&'static str>,
+    /// 每个材质的背面剔除方式，供绘制时按组挑管线变体。
+    material_cull: Vec<CullMode>,
     /// 这份资源用到的全部贴图；同模多实例共享这一份。
     textures: TextureTable,
 }
@@ -226,6 +229,7 @@ impl GpuMesh {
             material_transparent: material_state.transparent,
             material_outline: material_state.outline,
             material_backend: material_state.backend,
+            material_cull: material_state.cull,
             textures,
         })
     }
@@ -289,6 +293,14 @@ impl GpuMesh {
             .get(material_index)
             .copied()
             .unwrap_or("unlit")
+    }
+
+    /// 某个材质组的背面剔除方式。
+    pub(crate) fn material_cull(&self, material_index: usize) -> CullMode {
+        self.material_cull
+            .get(material_index)
+            .copied()
+            .unwrap_or(CullMode::None)
     }
 
     /// 按组下标取分组。

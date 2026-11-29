@@ -6,7 +6,13 @@
 use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Vec3};
-use renderer_core::{backend, capture::FrameImage, import, Renderer, ShadingRegistry};
+use renderer_core::{
+    backend,
+    capture::FrameImage,
+    import,
+    model::{Cull, MaterialGroup, MaterialProfile, Mesh, MeshVertex},
+    Renderer, ShadingRegistry,
+};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
@@ -24,6 +30,11 @@ fn headless(model_file: &str) -> Renderer {
     let mesh = import::ImportRegistry::with_builtin()
         .load(models.join(model_file))
         .unwrap_or_else(|error| panic!("failed to load {model_file}: {error:#}"));
+    headless_mesh(mesh)
+}
+
+fn headless_mesh(mesh: Mesh) -> Renderer {
+    let models = models_dir();
     let mut renderer = pollster::block_on(Renderer::new_headless(
         backend::create_instance(),
         (WIDTH, HEIGHT),
@@ -244,5 +255,68 @@ fn the_light_pass_fills_the_shadow_map() {
     assert!(
         written < depths.len(),
         "the shadow pass covered the whole map; the light projection is likely wrong"
+    );
+}
+
+/// 一张朝向 +Z 的四边形：从 +Z 看是正面，绕 Y 轴转 180° 之后看到的就是背面。
+fn quad_mesh(cull: Cull) -> Mesh {
+    let normal = [0.0, 0.0, 1.0];
+    let color = [0.9, 0.35, 0.30];
+    let corner = |x: f32, y: f32, u: f32, v: f32| MeshVertex {
+        position: [x, y, 0.0],
+        normal,
+        color,
+        uv: [u, v],
+        bone_indices: [0; 4],
+        bone_weights: [1.0, 0.0, 0.0, 0.0],
+    };
+    let mut material = MaterialProfile::opaque();
+    material.cull = cull;
+    Mesh {
+        name: "quad".into(),
+        vertices: vec![
+            corner(-0.9, -0.9, 0.0, 1.0),
+            corner(0.9, -0.9, 1.0, 1.0),
+            corner(0.9, 0.9, 1.0, 0.0),
+            corner(-0.9, 0.9, 0.0, 0.0),
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        materials: vec![material],
+        groups: vec![MaterialGroup {
+            material_index: 0,
+            index_start: 0,
+            index_count: 6,
+        }],
+        texture_paths: Vec::new(),
+        bones: Vec::new(),
+    }
+}
+
+/// 材质变体的第一维：背面剔除必须真的按材质分流，而不是全场景一刀切。
+#[test]
+fn a_material_chooses_whether_its_back_faces_are_drawn() {
+    // 绕 Y 转 180°：相机看到的是背面。
+    let flipped = Mat4::from_rotation_y(std::f32::consts::PI);
+
+    let mut culled = headless_mesh(quad_mesh(Cull::Back));
+    culled
+        .set_instance_transform(0, flipped)
+        .expect("rotating the quad should work");
+    let culled_pixels = visible_pixels(&render(&mut culled));
+
+    let mut double_sided = headless_mesh(quad_mesh(Cull::None));
+    double_sided
+        .set_instance_transform(0, flipped)
+        .expect("rotating the quad should work");
+    let double_sided_pixels = visible_pixels(&render(&mut double_sided));
+
+    println!("culled {culled_pixels} px, double-sided {double_sided_pixels} px");
+    assert!(
+        culled_pixels < 20,
+        "back-face culling should hide the flipped quad, {culled_pixels} pixels survived"
+    );
+    assert!(
+        double_sided_pixels > 2000,
+        "a two-sided material must draw its back face, only {double_sided_pixels} pixels"
     );
 }

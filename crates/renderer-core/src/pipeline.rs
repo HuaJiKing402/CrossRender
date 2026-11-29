@@ -46,6 +46,7 @@ pub(crate) enum DepthMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CullMode {
     None,
+    Back,
     Front,
 }
 
@@ -151,6 +152,7 @@ impl PipelineCache {
         };
         let cull_mode = match key.cull {
             CullMode::None => None,
+            CullMode::Back => Some(Face::Back),
             CullMode::Front => Some(Face::Front),
         };
         let depth_stencil = match key.depth {

@@ -1,17 +1,20 @@
 use std::path::Path;
 
 use crate::{
-    model::{texture::TextureTable, MaterialProfile},
+    model::{texture::TextureTable, Cull, MaterialProfile},
+    pipeline::CullMode,
     shading::{ShadingBackend, ShadingData, ShadingRegistry, Unlit},
 };
 
-/// 每个材质的 GPU 绑定与透明/描边分类结果。
+/// 每个材质的 GPU 绑定与透明/描边/剔除分类结果。
 pub(crate) struct MaterialState {
     pub bind_groups: Vec<wgpu::BindGroup>,
     pub transparent: Vec<bool>,
     pub outline: Vec<bool>,
     /// 每个材质用的着色后端名，供绘制时按组挑管线。
     pub backend: Vec<&'static str>,
+    /// 每个材质的背面剔除方式，供绘制时按组挑管线变体。
+    pub cull: Vec<CullMode>,
 }
 
 /// 材质整体半透明（或 alpha 通道整体偏低）时才使用 blend；
@@ -44,7 +47,18 @@ pub(crate) fn create_material_state(
         .collect();
     let outline: Vec<bool> = materials
         .iter()
-        .map(|material| material.outline.is_some())
+        .map(|material| {
+            // 描边壳靠"沿法线外扩 + 只留背面"成立，双面材质没有唯一的外侧，
+            // 画出来是一层和内壁糊在一起的壳，所以直接不给它描边。
+            material.outline.is_some() && material.cull == Cull::Back
+        })
+        .collect();
+    let cull: Vec<CullMode> = materials
+        .iter()
+        .map(|material| match material.cull {
+            Cull::None => CullMode::None,
+            Cull::Back => CullMode::Back,
+        })
         .collect();
     let backend: Vec<&'static str> = materials
         .iter()
@@ -88,5 +102,6 @@ pub(crate) fn create_material_state(
         transparent,
         outline,
         backend,
+        cull,
     }
 }
