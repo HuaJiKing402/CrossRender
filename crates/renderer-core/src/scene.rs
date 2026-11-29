@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// 一次绘制能带的最大光源数。uniform 里按定长数组上传，超出的灯直接丢掉。
-pub(crate) const MAX_LIGHTS: usize = 4;
+pub const MAX_LIGHTS: usize = 4;
 
 /// 场景里的一盏方向光。
 ///
@@ -121,6 +121,8 @@ struct Uniforms {
     camera_position: [f32; 4],
     /// 只有做环境反射的着色后端读取（球面贴图需要在相机空间算反射）。
     view_rotation: [[f32; 4]; 4],
+    /// 主光的光源视图投影；阴影图渲染与着色时的投影都读它。
+    light_view_projection: [[f32; 4]; 4],
     /// 每盏灯的方向（xyz），w 留空。
     light_directions: [[f32; 4]; MAX_LIGHTS],
     /// 每盏灯的颜色 × 强度（rgb），a 固定 1。
@@ -129,12 +131,13 @@ struct Uniforms {
     light_count: [u32; 4],
 }
 
-/// 全帧共享的那部分帧状态：相机位置、视图旋转、光照。
+/// 全帧共享的那部分帧状态：相机位置、视图旋转、光照、光源投影。
 #[derive(Clone, Copy)]
 pub(crate) struct FrameUniforms {
     pub camera_position: [f32; 4],
     pub view_rotation: [[f32; 4]; 4],
     pub lighting: Lighting,
+    pub light_view_projection: [[f32; 4]; 4],
 }
 
 fn matrices_to_floats(matrices: &[Mat4]) -> Vec<f32> {
@@ -431,6 +434,7 @@ impl Instance {
             model: self.transform.to_cols_array_2d(),
             camera_position: frame.camera_position,
             view_rotation: frame.view_rotation,
+            light_view_projection: frame.light_view_projection,
             light_directions: frame.lighting.directions,
             light_colors: frame.lighting.colors,
             light_count: [frame.lighting.count, 0, 0, 0],

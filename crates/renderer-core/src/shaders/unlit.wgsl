@@ -3,6 +3,8 @@ struct Uniforms {
     model: mat4x4<f32>,
     camera_position: vec4<f32>,
     view_rotation: mat4x4<f32>,
+    // 主光的光源视图投影；unlit 不读它。
+    light_view_projection: mat4x4<f32>,
     // 与其它着色后端共用的 uniform 布局；unlit 不读取光照。
     light_directions: array<vec4<f32>, 4>,
     light_colors: array<vec4<f32>, 4>,

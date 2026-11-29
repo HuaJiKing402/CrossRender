@@ -60,10 +60,11 @@ impl ShadingRegistry {
         }
     }
 
-    /// 内核自带的无光照后端。
+    /// 内核自带的后端：无光照 + 受光（含阴影图）。
     pub fn with_builtin() -> Self {
         let mut registry = Self::new();
         registry.register(Box::new(UnlitBackend));
+        registry.register(Box::new(crate::lit::LitBackend));
         registry
     }
 

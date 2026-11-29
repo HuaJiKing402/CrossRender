@@ -71,6 +71,16 @@ pub(crate) struct ScenePasses {
     passes: Vec<ScenePass>,
 }
 
+/// 建管线要用的两套布局。
+///
+/// 深度预通道与描边只要 group 0 / group 1；surface 类还要在 group 2 上读阴影图，
+/// 所以不能共用一套布局——多挂一组而 shader 不声明，绑定组就必须跟着一起绑。
+#[derive(Clone, Copy)]
+pub(crate) struct PassLayouts<'a> {
+    pub base: &'a PipelineLayout,
+    pub surface: &'a PipelineLayout,
+}
+
 impl ScenePasses {
     /// 根据场景需要的 pass 构建计划，同时保证对应管线存在。
     ///
@@ -79,7 +89,7 @@ impl ScenePasses {
     pub fn build(
         cache: &mut PipelineCache,
         device: &wgpu::Device,
-        layout: &PipelineLayout,
+        layouts: PassLayouts<'_>,
         format: TextureFormat,
         required: PassSet,
         samples: u32,
@@ -90,7 +100,7 @@ impl ScenePasses {
             .flat_map(|pass| match pass.draw {
                 PassDraw::DepthPrepass | PassDraw::OutlineGroups => vec![ScenePass {
                     label: pass.label,
-                    pipeline: cache.ensure(device, layout, format, samples, pass.pipeline),
+                    pipeline: cache.ensure(device, layouts.base, format, samples, pass.pipeline),
                     draw: pass.draw,
                 }],
                 PassDraw::OpaqueGroups | PassDraw::TransparentGroupsOrdered => {
@@ -101,7 +111,7 @@ impl ScenePasses {
                             shading: ShadingModel::Surface(backend.name()),
                             ..pass.pipeline
                         };
-                        cache.ensure(device, layout, format, samples, key);
+                        cache.ensure(device, layouts.surface, format, samples, key);
                     }
                     vec![ScenePass {
                         label: pass.label,

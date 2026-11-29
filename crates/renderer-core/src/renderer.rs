@@ -14,7 +14,7 @@ use crate::{
     model::Mesh,
     node::{NodeId, NodeTree},
     overlay::FpsOverlay,
-    pass::{PassDraw, PassSet, ScenePasses},
+    pass::{PassDraw, PassLayouts, PassSet, ScenePasses},
     pipeline::{PipelineCache, PipelineKey, ShadingModel},
     renderer_helpers::{blit_bind_group_layout, create_blit_pipeline, create_depth_texture},
     scene::{
@@ -22,6 +22,7 @@ use crate::{
         LEGACY_LIGHT_DIRECTION,
     },
     shading::ShadingRegistry,
+    shadow::{fit_light_projection, ShadowMap, SHADOW_MAP_SIZE},
     skinning::Pose,
 };
 
@@ -63,8 +64,10 @@ pub struct Renderer {
     pipelines: PipelineCache,
     /// 本帧的 pass 计划：顺序与每步的管线、绘制范围都在这里。
     scene_passes: ScenePasses,
-    /// 管线布局：group 0 每对象、group 1 材质；加新网格要重建 pass 计划时用得上。
+    /// 管线布局：group 0 每对象、group 1 材质；描边与深度预通道用它。
     pipeline_layout: wgpu::PipelineLayout,
+    /// surface 类管线的布局：在上面两组之外再挂一组阴影（group 2）。
+    surface_layout: wgpu::PipelineLayout,
     /// group 0 的布局：每对象 uniform + 骨骼矩阵。
     object_layout: wgpu::BindGroupLayout,
     /// group 1 的布局：材质 uniform 与贴图。
@@ -84,6 +87,8 @@ pub struct Renderer {
     instance_nodes: Vec<NodeId>,
     /// 本帧通过视锥剔除的实例；与 `instances` 等长，四条 pass 都读它。
     visible: Vec<bool>,
+    /// 主光的阴影图；一张固定 1024² 的深度图，每帧重画。
+    shadow: ShadowMap,
     sampler: wgpu::Sampler,
     shading_sampler: wgpu::Sampler,
     depth_texture: wgpu::Texture,
@@ -405,9 +410,21 @@ impl Renderer {
         let mut nodes = NodeTree::new();
         let first_node = nodes.add_root(Mat4::IDENTITY);
 
+        // 阴影图先建：surface 管线的布局要把它的绑定组占位算进去。
+        let shadow = ShadowMap::new(&device, &object_layout);
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh pipeline layout"),
             bind_group_layouts: &[Some(&object_layout), Some(&material_layout)],
+            ..Default::default()
+        });
+        let surface_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("surface pipeline layout"),
+            bind_group_layouts: &[
+                Some(&object_layout),
+                Some(&material_layout),
+                Some(shadow.layout()),
+            ],
             ..Default::default()
         });
 
@@ -415,7 +432,10 @@ impl Renderer {
         let scene_passes = ScenePasses::build(
             &mut pipelines,
             &device,
-            &pipeline_layout,
+            PassLayouts {
+                base: &pipeline_layout,
+                surface: &surface_layout,
+            },
             format,
             required,
             samples,
@@ -469,12 +489,14 @@ impl Renderer {
             pipelines,
             scene_passes,
             pipeline_layout,
+            surface_layout,
             object_layout,
             material_layout,
             shading,
             lights: vec![Light::new(LEGACY_LIGHT_DIRECTION, Vec3::ONE)],
             meshes: vec![first_mesh],
             instances: vec![first_instance],
+            shadow,
             nodes,
             instance_nodes: vec![first_node],
             visible: vec![true],
@@ -672,7 +694,10 @@ impl Renderer {
         self.scene_passes = ScenePasses::build(
             &mut self.pipelines,
             self.gpu.device(),
-            &self.pipeline_layout,
+            PassLayouts {
+                base: &self.pipeline_layout,
+                surface: &self.surface_layout,
+            },
             self.target.format,
             required,
             self.target.samples,
@@ -759,10 +784,18 @@ impl Renderer {
         let elapsed = self.start.elapsed().as_secs_f32();
         let eye = self.camera.eye();
         let view_projection = self.camera.view_projection();
+        // 阴影图的取景只跟场景范围与主光方向有关，和相机无关：镜头外的物体
+        // 只要影子落进画面里，也必须留在阴影图里。
+        let bounds = self.scene_bounds();
+        let light_view_projection = fit_light_projection(
+            bounds,
+            self.lights.first().map(|l| l.direction).unwrap_or_default(),
+        );
         let frame = FrameUniforms {
             camera_position: [eye.x, eye.y, eye.z, 1.0],
             view_rotation: Mat4::from_mat3(Mat3::from_mat4(self.camera.view())).to_cols_array_2d(),
             lighting: Lighting::from_lights(&self.lights),
+            light_view_projection: light_view_projection.to_cols_array_2d(),
         };
 
         let queue = self.gpu.queue();
@@ -803,9 +836,68 @@ impl Renderer {
         self.visible.get(instance).copied().unwrap_or(true)
     }
 
+    /// 场景在世界空间的包围盒：所有实例的局部盒按各自变换展开后取并集。
+    fn scene_bounds(&self) -> (Vec3, Vec3) {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        for instance in &self.instances {
+            let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                continue;
+            };
+            let bounds = mesh.bounds().transformed(instance.transform());
+            min = min.min(bounds.min_corner());
+            max = max.max(bounds.max_corner());
+            any = true;
+        }
+        if any {
+            (min, max)
+        } else {
+            (Vec3::splat(-1.0), Vec3::splat(1.0))
+        }
+    }
+
     /// 本帧通过视锥剔除的实例数；上一帧的结果，供统计与调试用。
     pub fn visible_instance_count(&self) -> usize {
         self.visible.iter().filter(|visible| **visible).count()
+    }
+
+    /// 从主光方向把不透明几何画进阴影图。
+    ///
+    /// 这一步不看相机视锥：视锥外的东西也可能把影子投进画面。渲染顺序上它必须
+    /// 排在场景 pass 之前，两者之间由 wgpu 自己插入深度写入 → 采样读的同步。
+    fn encode_shadow(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shadow pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: self.shadow.view(),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(self.shadow.pipeline());
+        for instance in &self.instances {
+            let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                continue;
+            };
+            pass.set_bind_group(0, instance.bind_group(), &[]);
+            mesh.bind(&mut pass);
+            // 透明分组不投影：它们的轮廓本来就该被看穿。
+            for (_, group) in mesh.opaque_groups() {
+                pass.draw_indexed(
+                    group.index_start as u32..(group.index_start + group.index_count) as u32,
+                    0,
+                    0..1,
+                );
+            }
+        }
     }
 
     /// 把整帧场景画进给定的颜色目标（深度 prepass / 描边 / 不透明 / 透明 / FPS）。
@@ -813,6 +905,8 @@ impl Renderer {
     /// 目标由调用方决定：现在只有场景这一张，加了后处理之后，第二遍 pass
     /// 也走同一个入口，把数据画到另一张目标上。
     fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder, target: &ColorTarget) {
+        self.encode_shadow(encoder);
+
         // 透明分组跨实例统一排序：一个实例的近处透明面必须排在另一个实例的远处透明面之后。
         let transparent_draws =
             transparent_draw_order(&self.meshes, &self.instances, self.camera.eye());
@@ -887,6 +981,7 @@ impl Renderer {
                 }
                 PassDraw::OpaqueGroups => {
                     // surface 类 pass：管线按材质后端逐组选。
+                    pass.set_bind_group(2, self.shadow.bind_group(), &[]);
                     for (index, instance) in self.instances.iter().enumerate() {
                         if !self.is_visible(index) {
                             continue;
@@ -909,6 +1004,7 @@ impl Renderer {
                 }
                 PassDraw::TransparentGroupsOrdered => {
                     // 顺序是全局的，所以按 (实例, 分组) 直接画，不按实例分组循环。
+                    pass.set_bind_group(2, self.shadow.bind_group(), &[]);
                     for &(instance_index, group_index) in &transparent_draws {
                         if !self.is_visible(instance_index) {
                             continue;
@@ -1131,6 +1227,75 @@ impl Renderer {
         readback.unmap();
 
         Ok(FrameImage::new(width, height, pixels))
+    }
+
+    /// 回读阴影图的深度（0..1，行优先）。会阻塞等 GPU，只给测试与调试用。
+    pub fn shadow_depth_pixels(&self) -> Result<Vec<f32>> {
+        let size = SHADOW_MAP_SIZE;
+        let bytes_per_row = size * 4;
+        let readback = self.gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow readback"),
+            size: (bytes_per_row * size) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            self.gpu
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("shadow readback encoder"),
+                });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.shadow.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(size),
+                },
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.gpu.queue().submit(Some(encoder.finish()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        self.gpu
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| anyhow!("waiting for the shadow readback failed: {error:?}"))?;
+        receiver
+            .recv()
+            .map_err(|_| anyhow!("shadow readback callback was dropped"))?
+            .map_err(|error| anyhow!("shadow readback mapping failed: {error:?}"))?;
+
+        let mut depths = Vec::with_capacity((size * size) as usize);
+        {
+            let view = readback
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|error| anyhow!("failed to map the shadow readback: {error:?}"))?;
+            for texel in view.as_chunks::<4>().0 {
+                depths.push(f32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]]));
+            }
+        }
+        readback.unmap();
+
+        Ok(depths)
     }
 
     /// 渲染一帧到离屏目标并写成 PNG。

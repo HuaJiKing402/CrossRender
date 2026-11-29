@@ -5,6 +5,8 @@ struct Uniforms {
     model: mat4x4<f32>,
     camera_position: vec4<f32>,
     view_rotation: mat4x4<f32>,
+    // 主光的光源视图投影，阴影采样用它把世界坐标投回光源空间。
+    light_view_projection: mat4x4<f32>,
     // 每盏灯的方向（xyz），由 CPU 端归一化后写入。
     light_directions: array<vec4<f32>, 4>,
     // 每盏灯的颜色 × 强度（rgb）。
@@ -15,6 +17,10 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> bone_matrices: array<mat4x4<f32>>;
+
+// 主光的单级阴影图：比较采样，采样时直接拿参考深度和纹素比出可见性。
+@group(2) @binding(0) var shadow_map: texture_depth_2d;
+@group(2) @binding(1) var shadow_sampler: sampler_comparison;
 
 const INVALID_BONE_INDEX: u32 = 4294967295u;
 
@@ -49,6 +55,31 @@ struct MaterialParams {
     ambient: vec4<f32>,
     specular: vec4<f32>,
 };
+
+// 把世界坐标投回光源空间，用比较采样取可见性。
+//
+// 落在光源图之外（或光源背后）的片元一律按完全受光处理：那条分支本来是
+// 没被阴影图覆盖到的地方，按阴影处理会在场景边缘刷出一圈假的暗边。
+fn shadow_visibility(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    // 沿法线把取样点推出表面一个阴影图纹素：自遮挡条纹（acne）是深度图分辨率
+    // 不够的必然产物，只靠深度常量偏移要做得很厚才能压住，那会把贴地的接触阴影
+    // 一起吃掉。按纹素尺寸做正常偏移，代价几乎为零。
+    const SHADOW_SIZE: f32 = 1024.0;
+    let world_per_texel = 2.0 / (abs(uniforms.light_view_projection[0].x) * SHADOW_SIZE);
+    let offset_position = world_position + normal * world_per_texel * 1.5;
+    let clip = uniforms.light_view_projection * vec4<f32>(offset_position, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return 1.0;
+    }
+    // 偏移量对应阴影图渲染时的常量/斜率偏移；这两处要一起调，只改一边会重新出现条纹。
+    let bias = 0.0008;
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, ndc.z - bias);
+}
 
 @group(1) @binding(0) var<uniform> material: MaterialParams;
 @group(1) @binding(1) var diffuse_texture: texture_2d<f32>;
@@ -107,6 +138,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // 半兰伯特：把 dot 从 [-1,1] 映射到 [0,1]，让掠射面仍落在线性渐变里，
     // 而不是背光侧一律 clamp 到 0（那样整片背光会塌成同一个色阶）。
     let shade = clamp(dot(normal, light_direction) * 0.5 + 0.5, 0.0, 1.0);
+    // 阴影只压暗"已经算出来的颜色"。不要把它乘进 shade：toon 图的亮端在不同
+    // 材质上分别位于 v=0 / v=1（代码里有 1-shade 的分支），把取样坐标乘暗会在
+    // 那些材质上反向变亮。这里给一个环境光下限，阴影区是压暗而不是纯黑。
+    const SHADOW_FLOOR: f32 = 0.35;
+    let shadow = mix(SHADOW_FLOOR, 1.0, shadow_visibility(input.world_position, normal));
     // toon 图的渐变轴与亮端位置由 CPU 端检测后编码进 ambient.w，
     // 不能一律按 (shade, 0.5) 采样，否则纵向 toon 图会被压成一条线。
     let toon_code = u32(material.ambient.w + 0.5);
@@ -148,14 +184,15 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // shade (N·L) 只用于生成 ramp 采样坐标，不再单独乘 diffuse，否则暗部被压暗两次。
     let base = input.color * texel.rgb
         * (material.diffuse.rgb * light_color + material.ambient.rgb);
-    var color = base * toon;
+    var color = base * toon * shadow;
     // specular_strength 在 PMX 里是高光指数；0 表示关闭高光。
     // 直接 clamp 到 1 会把"关闭"变成一层铺满整个表面的宽高光，所以先门控。
     if (material.specular.w > 0.0) {
         let half_direction = normalize(light_direction + view_direction);
         let specular_exponent = clamp(material.specular.w, 1.0, 100.0);
         let highlight = pow(max(dot(normal, half_direction), 0.0), specular_exponent);
-        color += material.specular.rgb * highlight;
+        // 高光同样受遮挡：阴影里还能反光会显得浮。
+        color += material.specular.rgb * highlight * shadow;
     }
 
     let sphere_mode = u32(material.params.y);

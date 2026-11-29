@@ -221,3 +221,28 @@ fn an_offscreen_instance_is_culled() {
         "a culled instance must not change a single pixel, mean delta was {mean:.4}"
     );
 }
+
+/// 阴影 pass 真的往阴影图里写了东西，而且没把整张图铺满。
+#[test]
+fn the_light_pass_fills_the_shadow_map() {
+    const SHADOW_SIZE: usize = 1024;
+
+    let mut renderer = headless("test_cube.obj");
+    render(&mut renderer);
+
+    let depths = renderer
+        .shadow_depth_pixels()
+        .expect("reading the shadow map should work");
+    assert_eq!(depths.len(), SHADOW_SIZE * SHADOW_SIZE);
+
+    // 清屏值是 1.0；被几何覆盖的纹素一定小于它。
+    let written = depths.iter().filter(|depth| **depth < 0.999).count();
+    assert!(
+        written > 0,
+        "the shadow pass drew nothing: every texel is still cleared"
+    );
+    assert!(
+        written < depths.len(),
+        "the shadow pass covered the whole map; the light projection is likely wrong"
+    );
+}

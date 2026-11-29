@@ -4,7 +4,7 @@
 
 MMD（PMX / VMD）是第一个完整接入的格式与着色模型；它的专有逻辑已剥离到独立的 `mmd` crate，内核只认识「网格 + 材质 + 着色模型 + pass」，换模型格式或换着色风格不需要改渲染代码。
 
-当前版本：workspace `0.1.0`，最近发布 tag `v0.7.4-cleanup`。
+当前版本：workspace `0.1.0`，最近发布 tag `v0.10.0`。
 
 ---
 
@@ -16,17 +16,21 @@ MMD（PMX / VMD）是第一个完整接入的格式与着色模型；它的专�
 | PMX 装载 | ✅ | 独立 `mmd` crate：几何、材质、骨骼、贴图路径 |
 | VMD 动画 | ⚠️ | 能解析能播；按 `elapsed * 60` 采样，实际是 **2× 速**，到尾帧 clamp 不循环，贝塞尔插值未生效 |
 | 骨骼蒙皮 | ✅ | CPU 算矩阵 + storage buffer，最多 4 权重 |
-| Toon 明暗 | ✅ | `mmd` crate 的 toon 后端：ramp 查表 + 逐贴图轴向检测 + Clamp 采样 |
+| Toon 明暗 | ⚠️ | `mmd` crate 的 toon 后端：ramp 查表 + 逐贴图轴向检测 + Clamp 采样；已接阴影图，但阴影是整体乘在颜色上，不参与 ramp 取样坐标 |
 | 描边 | ✅ | 独立 pass，`cull Front`，跳过透明材质 |
 | Sphere map | ⚠️ | 相机空间反射已修；采样器与 ramp 共用 Clamp，轮廓边缘会糊 |
-| 高光 | ⚠️ | 有强度门控与指数钳制；不参与 ramp 调制 |
+| 高光 | ⚠️ | 有强度门控与指数钳制；不参与 ramp 调制；已衰减进阴影 |
 | 深度预通道 | ✅ | 仅在有描边的场景构建 |
 | 半透明 | ⚠️ | 仅按材质组质心从远到近排序 |
 | 离屏渲染 | ✅ | 场景画到 `scene_color`，再由全屏三角形 blit 到 surface |
-| MSAA | ⚠️ | 场景目标按格式特性取 4x→2x→单采样；深度附件跟不上就整体退回 1。后处理与阴影仍未实现 |
-| 后处理 / 阴影 | ❌ | 均未实现 |
+| MSAA | ⚠️ | 场景目标按格式特性取 4x→2x→单采样；深度附件跟不上就整体退回 1。后处理仍未实现 |
+| 阴影图 | ⚠️ | 单级 1024 `Depth32Float`，比较采样 + 法线偏移，只有第一盏灯投影、只有不透明分组进阴影图；硬边、无 PCF、无级联 |
+| 受光着色（内核） | ✅ | 内置 `lit` 后端：半兰伯特 + 阴影图，环境光与方向光分开算，供内核自己验收阴影 |
+| 后处理 | ❌ | HDR 中间目标与 tonemap 未实现 |
 | 多模型 / 多实例 | ✅ | `GpuMesh` 资源 + `Instance` 实例，每实例自带 model 矩阵；同模多实例共享几何 |
-| 场景图 / 父子层级 | ❌ | 实例是平铺列表，没有节点树、没有父变换继承 |
+| 场景图 / 父子层级 | ⚠️ | `node::NodeTree`：单次前向遍历算世界变换。只能往已有节点下挂新节点，不支持换父级 |
+| 光源列表 | ⚠️ | 最多 4 盏方向光；第一盏决定 toon 色阶轴与阴影方向，其余只叠颜色 |
+| 视锥剔除 | ✅ | 实例 AABB × 6 个视锥平面；透明分组复用同一份可见性结果 |
 | 无头渲染 | ✅ | `Renderer::new_headless` + `render_offscreen`，不需要窗口与交换链 |
 | 画面读回 / 截图 | ✅ | `read_scene_rgba` 返回 RGBA8，`capture_png` 直接落盘 |
 | 画面回归测试 | ✅ | `tests/golden.rs`，基线图在 `tests/golden/` |
@@ -89,7 +93,7 @@ cargo test -p renderer-core    # 内核，47 个：不含任何 MMD 依赖
 cargo test -p mmd              # 插件，9 个：PMX/VMD 解析、toon 表与后端
 ```
 
-内核的依赖图里没有 `mmd`（`cargo tree -p renderer-core -e normal,dev,build` 里搜不到它），所以内核的用例不会因为插件改动而红，插件坏了也不会拖住内核的门禁。内核这一侧覆盖 OBJ/glTF 解析、内置网格、骨骼蒙皮、相机、FPS 统计、节点树、光源列表、视锥剔除、画面回读与像素封装、黄金图回归、GPU 计时契约，以及一个 Vulkan 适配器冒烟测试；PMX/VMD 与 toon 的用例都在 `mmd` 里。
+内核的依赖图里没有 `mmd`（`cargo tree -p renderer-core -e normal,dev,build` 里搜不到它），所以内核的用例不会因为插件改动而红，插件坏了也不会拖住内核的门禁。内核这一侧覆盖 OBJ/glTF 解析、内置网格、骨骼蒙皮、相机、FPS 统计、节点树、光源列表、视锥剔除、阴影图、画面回读与像素封装、黄金图回归、GPU 计时契约，以及一个 Vulkan 适配器冒烟测试；PMX/VMD 与 toon 的用例都在 `mmd` 里。
 
 ### 验证与回归
 
@@ -107,9 +111,10 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | 任何 warning 即失败 |
 | 构建 | `cargo build --workspace` | — |
 | 分层约束 | `cargo tree -p renderer-core -e normal,dev,build` | 依赖图里出现 `mmd` 即失败 |
-| 内核测试 | `cargo test -p renderer-core` | 47 个测试 |
+| 内核测试 | `cargo test -p renderer-core` | 53 个测试 |
 | 插件测试 | `cargo test -p mmd` | 9 个测试 |
 | 多实例 | `cargo test -p renderer-core --test scene` | 加实例/加网格后画面必须多出内容，错下标必须报错，父节点移动必须带动子实例，视锥外实例必须被剔除且画面逐像素不变 |
+| 阴影图 | `cargo test -p renderer-core --test shadow` | 光源 pass 必须往深度图里写进纹素；受光后端画墙 + 立方体时，墙上至少 150 个像素要比"只有墙"暗 20 以上 |
 | 画面回归 | `cargo test -p renderer-core --test golden` | 平均通道差 ≤ 3，且单像素差 > 8 的占比 ≤ 1% |
 
 黄金图的基线是仓库里提交的 PNG（`tests/golden/`），由无头渲染生成：320×240、默认轨道相机再偏转成三分之四视角。改了着色确实该变画面时，用 `-UpdateGolden` 重生成，并把新图和代码一起提交、在提交信息里写清为什么变。
@@ -231,7 +236,9 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 
 **Sphere map**：法线转到相机空间，对视线方向 `(0,0,-1)` 求反射，`uv = (r.x*0.5+0.5, 0.5-r.y*0.5)`。模式 1 乘算、模式 2 加算。
 
-**着色扩展槽**：`MaterialProfile.shading` 是 `Option<Box<dyn ShadingData>>`，`None` 表示无光照。内核内置 `Unlit`；toon 由 `mmd` crate 以插件形式提供——`mmd::toon::ToonParams` 实现 `ShadingData`，`mmd::toon::ToonBackend` 实现 `ShadingBackend` 并注册进 `ShadingRegistry`。PMX 的 `toon_reference`、索引 `-1`、内置表越界回落这些约定由 `mmd::pmx::toon_params` 翻译，内核代码里不出现 MMD 的名字。
+**着色扩展槽**：`MaterialProfile.shading` 是 `Option<Box<dyn ShadingData>>`，`None` 表示无光照。内核内置两个后端：`Unlit`（贴图 × 顶点色 × 漫反射）与 `lit`（半兰伯特 + 阴影图，环境光与方向光分开算）；toon 由 `mmd` crate 以插件形式提供——`mmd::toon::ToonParams` 实现 `ShadingData`，`mmd::toon::ToonBackend` 实现 `ShadingBackend` 并注册进 `ShadingRegistry`。PMX 的 `toon_reference`、索引 `-1`、内置表回落到这些约定由 `mmd::pmx::toon_params` 翻译，内核代码里不出现 MMD 的名字。
+
+`lit` 存在的意义是可自证：内核要验收 shadow map，就得有一个自己会采样阴影图的着色后端，否则阴影对不对只能靠插件的截图肉眼确认。它的画面基线是 `tests/golden/test_wall_shadow.png`，数值判据在 `tests/shadow.rs`。
 
 **贴图表**：`TextureTable` 只持有模型漫反射贴图与一张白色兜底；ramp 这类着色专用查找表由各后端在构建材质绑定时自己准备。
 
@@ -242,8 +249,8 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 ## 已知限制
 
 1. 动画速度是名义值的 2 倍，且不循环（`clip.sample(elapsed * 60.0)` 而 VMD 是 30 fps 语义）。
-2. 光照只有方向光，最多 4 盏（uniform 里的定长数组）；第 0 盏决定 toon 色阶轴与高光，其余只叠颜色，没有逐光衰减、没有阴影。
-3. 没有阴影：无 shadow map、无自阴影。
+2. 光照只有方向光，最多 4 盏（uniform 里的定长数组）；第 0 盏决定 toon 色阶轴、高光与阴影方向，其余只叠颜色，没有逐光衰减，也不投影。
+3. 阴影只有单级：1024 深度图、一盏灯、只覆盖不透明分组；硬边（比较采样线性过滤，无 PCF）、无级联、透明材质只采样不投影。toon 侧的阴影是整体乘在最终颜色上，不参与 ramp 取样坐标，所以观感是"压暗"而不是"落到影色端"。
 4. 颜色空间规则不统一：贴图按 sRGB 解码，材质色与顶点色当线性值直接用。
 5. 贴图无 mipmap、无压缩格式；14 张 800×800 在 debug 下启动约 9 秒。
 6. MSAA 只在场景目标上开（4x→2x→关，由颜色格式特性决定）；blit 到 surface 仍是单采样，不改变最终呈现的采样数。
@@ -265,7 +272,7 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 | M1 | v0.9.0 | 内核与资源分层 | `GpuContext`、统一贴图表、`ShadingData::Toon`、骨骼精简、多网格/场景实例 | **完成**（tag `v0.9.0`） |
 | M2 | v0.10.0 | MMD 插件化 | 导入器注册表、材质多 pass、着色扩展点、toon 整体下沉 mmd | **完成**（tag `v0.10.0`） |
 | M2.5 | — | 帧图与后处理 | 颜色目标参数化、多 pass、HDR 中间目标与 tonemap | 进行中：目标参数化已完成，tonemap 未开始 |
-| M3 | v0.11.0 | 场景与光照 | 节点树、光源列表、视锥剔除、shadow map、材质变体 | 进行中：前三项已完成，shadow map 未开始 |
+| M3 | v0.11.0 | 场景与光照 | 节点树、光源列表、视锥剔除、shadow map、材质变体 | 进行中：前四项已完成（阴影为单级硬边，内核 `lit` 后端自验收），材质变体未开始 |
 | M4 | v0.12.0 | 资产与动画 | 异步加载、mipmap、压缩纹理、动画修正 | 未开始 |
 | M5 | v1.0.0 | 平台与发布 | 多平台验证、文档重写、版本与性能基线 | 未开始 |
 

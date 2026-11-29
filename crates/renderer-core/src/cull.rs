@@ -54,6 +54,15 @@ impl Aabb {
         }
     }
 
+    /// 盒子的两个端点；取并集时用。
+    pub(crate) fn min_corner(self) -> Vec3 {
+        self.min
+    }
+
+    pub(crate) fn max_corner(self) -> Vec3 {
+        self.max
+    }
+
     /// 盒子和视锥有没有交集（保守：相交就返回 `true`）。
     ///
     /// 对每个平面取"最靠前"的那个角点；只要有角点在某个平面外侧，整盒就在视锥外。
