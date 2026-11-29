@@ -1,3 +1,5 @@
+mod ui;
+
 use std::{
     env,
     path::{Path, PathBuf},
@@ -8,10 +10,12 @@ use std::{
 use anyhow::{Context, Result};
 use mmd::vmd;
 use renderer_core::{backend, import, model, Renderer, ShadingRegistry};
+use ui::{
+    AnimationPanelData, DiagnosticsCollector, EguiOverlay, InputRouter, ModelPanelData, UiAction,
+};
 use winit::{
     application::ApplicationHandler,
-    dpi::PhysicalPosition,
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     window::{Window, WindowId},
@@ -54,12 +58,119 @@ struct App {
     report_gpu_time: bool,
     frame_count: u32,
     last_frame: Option<Instant>,
-    drag_button: Option<MouseButton>,
-    last_cursor: Option<PhysicalPosition<f64>>,
+    gui_enabled: bool,
+    ui_visible: bool,
+    ui: Option<EguiOverlay>,
+    diagnostics: Option<DiagnosticsCollector>,
+    input: InputRouter,
+    pending_actions: Vec<UiAction>,
     error: Option<String>,
 }
 
 impl App {
+    fn apply_ui_action(&mut self, action: UiAction) -> Result<()> {
+        match action {
+            UiAction::ResetCamera => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.reset_camera();
+                }
+            }
+            UiAction::MeasureGpuTime => {
+                let elapsed = self
+                    .renderer
+                    .as_mut()
+                    .context("renderer is not initialized")?
+                    .measure_gpu_time()?;
+                if let Some(diagnostics) = self.diagnostics.as_mut() {
+                    diagnostics.record_gpu_measurement(elapsed);
+                }
+            }
+            UiAction::SetVisible(visible) => self.ui_visible = visible,
+        }
+        Ok(())
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        if let Some(diagnostics) = self.diagnostics.as_mut() {
+            diagnostics.begin_frame(now);
+            if let Some(renderer) = self.renderer.as_ref() {
+                diagnostics.refresh(renderer, &window, now);
+            }
+        }
+        if let Some(ui) = self.ui.as_mut() {
+            let actions = {
+                let diagnostics = self
+                    .diagnostics
+                    .as_ref()
+                    .expect("GUI and diagnostics are initialized together");
+                ui.prepare_frame(&window, diagnostics.snapshot(), self.ui_visible)
+            };
+            self.pending_actions.extend(actions);
+        }
+        for action in std::mem::take(&mut self.pending_actions) {
+            if let Err(error) = self.apply_ui_action(action) {
+                self.fail(event_loop, format!("GUI action failed: {error:#}"));
+                return;
+            }
+        }
+
+        let submit_start = Instant::now();
+        let result = match (self.renderer.as_mut(), self.ui.as_mut()) {
+            (Some(renderer), Some(ui)) => renderer.render_frame_with_overlay(ui),
+            (Some(renderer), None) => renderer.render_frame(),
+            _ => return,
+        };
+        if let Some(ui) = self.ui.as_mut() {
+            ui.finish_frame();
+        }
+        if let Some(diagnostics) = self.diagnostics.as_mut() {
+            diagnostics.record_submit(submit_start.elapsed());
+        }
+        if let Err(error) = result {
+            self.fail(event_loop, format!("render error: {error:#}"));
+            return;
+        }
+
+        self.frame_count += 1;
+        if let Some(limit) = self.max_frames {
+            if self.frame_count >= limit {
+                let Some(renderer) = self.renderer.as_mut() else {
+                    return;
+                };
+                if let Some(path) = self.capture_path.clone() {
+                    match renderer.capture_png(Path::new(&path)) {
+                        Ok(()) => println!("captured {path}"),
+                        Err(error) => {
+                            self.fail(event_loop, format!("capture failed: {error:#}"));
+                            return;
+                        }
+                    }
+                }
+                if self.report_gpu_time {
+                    match renderer.measure_gpu_time() {
+                        Ok(Some(duration)) => {
+                            println!("GPU frame time: {:.3} ms", duration.as_secs_f64() * 1000.0)
+                        }
+                        Ok(None) => {
+                            println!("GPU frame time: unavailable (no usable clock on this driver)")
+                        }
+                        Err(error) => {
+                            self.fail(event_loop, format!("gpu timing failed: {error:#}"));
+                            return;
+                        }
+                    }
+                }
+                println!("rendered {} frames", self.frame_count);
+                event_loop.exit();
+            }
+        }
+        self.last_frame = Some(Instant::now());
+    }
+
     fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
         eprintln!("{message}");
         self.error = Some(message);
@@ -111,6 +222,7 @@ impl ApplicationHandler for App {
             },
             None => model::Mesh::triangle(),
         };
+        let model_panel = Some(ModelPanelData::from_mesh(&mesh, self.model_path.as_deref()));
         println!(
             "Model: {} ({} vertices, {} triangles, {} materials, {} textures, {} bones)",
             mesh.name,
@@ -151,6 +263,7 @@ impl ApplicationHandler for App {
         // MMD 的方向光约定：diffuse 先乘 0.6 再与 ambient 相加，避免亮面被 clamp。
         renderer.set_light([0.6, 0.6, 0.6, 1.0]);
 
+        let mut animation_panel = None;
         if let Some(path) = &self.vmd_path {
             let bytes = match std::fs::read(path) {
                 Ok(bytes) => bytes,
@@ -171,18 +284,33 @@ impl ApplicationHandler for App {
                 clip.name,
                 clip.bone_tracks.len()
             );
+            animation_panel = Some(AnimationPanelData::from_clip(&clip, Some(path)));
             renderer.set_animation(clip);
         }
 
-        if env::var("CROSS_RENDER_FPS").ok().as_deref() != Some("0") {
-            let font_path = env::var("FONT_PATH").ok().map(PathBuf::from);
-            let enabled = renderer.enable_fps_overlay(font_path.as_deref());
-            if enabled {
-                println!("Overlay: FPS");
-            } else {
-                println!("Overlay: FPS disabled (no usable font)");
+        let font_path = env::var("FONT_PATH").ok().map(PathBuf::from);
+        let (ui, diagnostics) = if self.gui_enabled {
+            let ui = EguiOverlay::new(
+                &window,
+                renderer.gpu(),
+                renderer.target_format(),
+                font_path.as_deref(),
+            );
+            let diagnostics =
+                DiagnosticsCollector::new(&renderer, &window, model_panel, animation_panel);
+            println!("Overlay: egui diagnostics (F1 toggle, F8 GPU timing)");
+            (Some(ui), Some(diagnostics))
+        } else {
+            if env::var("CROSS_RENDER_FPS").ok().as_deref() != Some("0") {
+                let enabled = renderer.enable_fps_overlay(font_path.as_deref());
+                if enabled {
+                    println!("Overlay: FPS");
+                } else {
+                    println!("Overlay: FPS disabled (no usable font)");
+                }
             }
-        }
+            (None, None)
+        };
 
         println!("Backend: {}", backend::BACKEND_LABEL);
         println!("Adapter: {}", renderer.adapter_name());
@@ -190,6 +318,8 @@ impl ApplicationHandler for App {
 
         self.window = Some(window);
         self.renderer = Some(renderer);
+        self.ui = ui;
+        self.diagnostics = diagnostics;
         self.last_frame = Some(Instant::now());
     }
 
@@ -199,116 +329,64 @@ impl ApplicationHandler for App {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.resize((size.width, size.height));
-                }
+        // 全局快捷键先于 GUI 消费；其余事件先交给 egui，再决定是否进入场景。
+        match &event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+                return;
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.logical_key == Key::Named(NamedKey::Escape) {
+            WindowEvent::KeyboardInput { event: key, .. }
+                if key.state == ElementState::Pressed && !key.repeat =>
+            {
+                if key.logical_key == Key::Named(NamedKey::Escape) {
                     event_loop.exit();
-                }
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyR))
-                {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.reset_camera();
-                    }
-                }
-            }
-            WindowEvent::MouseInput { state, button, .. } => match state {
-                ElementState::Pressed => {
-                    if matches!(
-                        button,
-                        MouseButton::Left | MouseButton::Right | MouseButton::Middle
-                    ) {
-                        self.drag_button = Some(button);
-                    }
-                }
-                ElementState::Released => {
-                    if self.drag_button == Some(button) {
-                        self.drag_button = None;
-                    }
-                }
-            },
-            WindowEvent::CursorMoved { position, .. } => {
-                let previous = self.last_cursor.replace(position);
-                if let (Some(previous), Some(button)) = (previous, self.drag_button) {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        let dx = (position.x - previous.x) as f32;
-                        let dy = (position.y - previous.y) as f32;
-                        match button {
-                            MouseButton::Left => renderer.orbit(dx, dy),
-                            MouseButton::Right | MouseButton::Middle => renderer.pan(dx, dy),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(position) => position.y as f32 / 50.0,
-                };
-                if lines != 0.0 {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.zoom(lines.clamp(-3.0, 3.0));
-                    }
-                }
-            }
-            WindowEvent::CursorLeft { .. } => {
-                self.drag_button = None;
-                self.last_cursor = None;
-            }
-            WindowEvent::Focused(false) => {
-                self.drag_button = None;
-                self.last_cursor = None;
-            }
-            WindowEvent::RedrawRequested => {
-                let Some(renderer) = self.renderer.as_mut() else {
-                    return;
-                };
-                if let Err(error) = renderer.render_frame() {
-                    self.fail(event_loop, format!("render error: {error:#}"));
                     return;
                 }
-                self.frame_count += 1;
-                if let Some(limit) = self.max_frames {
-                    if self.frame_count >= limit {
-                        if let Some(path) = self.capture_path.clone() {
-                            match renderer.capture_png(Path::new(&path)) {
-                                Ok(()) => println!("captured {path}"),
-                                Err(error) => {
-                                    self.fail(event_loop, format!("capture failed: {error:#}"));
-                                    return;
-                                }
-                            }
-                        }
-                        if self.report_gpu_time {
-                            match renderer.measure_gpu_time() {
-                                Ok(Some(duration)) => println!(
-                                    "GPU frame time: {:.3} ms",
-                                    duration.as_secs_f64() * 1000.0
-                                ),
-                                Ok(None) => {
-                                    println!("GPU frame time: unavailable (no usable clock on this driver)")
-                                }
-                                Err(error) => {
-                                    self.fail(event_loop, format!("gpu timing failed: {error:#}"));
-                                    return;
-                                }
-                            }
-                        }
-                        println!("rendered {} frames", self.frame_count);
-                        event_loop.exit();
-                    }
+                if self.gui_enabled && key.physical_key == PhysicalKey::Code(KeyCode::F1) {
+                    self.ui_visible = !self.ui_visible;
+                    return;
                 }
-                self.last_frame = Some(Instant::now());
+                if self.gui_enabled && key.physical_key == PhysicalKey::Code(KeyCode::F8) {
+                    self.pending_actions.push(UiAction::MeasureGpuTime);
+                    return;
+                }
             }
             _ => {}
+        }
+
+        let gui_consumed = match (self.ui.as_mut(), self.window.as_ref()) {
+            (Some(ui), Some(window)) => ui.on_window_event(window, &event, self.ui_visible),
+            _ => false,
+        };
+        if gui_consumed {
+            self.input.gui_consumed();
+        }
+
+        if let WindowEvent::Resized(size) = &event {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.resize((size.width, size.height));
+            }
+        }
+        if gui_consumed && !matches!(event, WindowEvent::RedrawRequested) {
+            return;
+        }
+
+        match &event {
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::KeyboardInput { event: key, .. }
+                if key.state == ElementState::Pressed
+                    && !key.repeat
+                    && key.physical_key == PhysicalKey::Code(KeyCode::KeyR) =>
+            {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.reset_camera();
+                }
+            }
+            _ => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    self.input.on_window_event(&event, renderer);
+                }
+            }
         }
     }
 
@@ -341,6 +419,8 @@ fn main() -> Result<()> {
         max_frames: max_frames_from_env(),
         capture_path: env::var("CROSS_RENDER_CAPTURE").ok(),
         report_gpu_time: env::var("CROSS_RENDER_GPU_TIME").is_ok(),
+        gui_enabled: env::var("CROSS_RENDER_GUI").ok().as_deref() != Some("0"),
+        ui_visible: true,
         ..Default::default()
     };
     event_loop.run_app(&mut app)?;
