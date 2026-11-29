@@ -8,15 +8,13 @@ use crate::{
     backend::BACKEND_LABEL,
     camera::OrbitCamera,
     capture::FrameImage,
+    frame::ColorTarget,
     gpu::GpuContext,
     model::Mesh,
     overlay::FpsOverlay,
     pass::{PassDraw, PassSet, ScenePasses},
     pipeline::{PipelineCache, PipelineKey, ShadingModel},
-    renderer_helpers::{
-        blit_bind_group_layout, create_blit_pipeline, create_depth_texture, create_resolve_target,
-        create_scene_color,
-    },
+    renderer_helpers::{blit_bind_group_layout, create_blit_pipeline, create_depth_texture},
     scene::{transparent_draw_order, validate_mesh, FrameUniforms, GpuMesh, Instance},
     shading::ShadingRegistry,
     skinning::Pose,
@@ -53,7 +51,7 @@ struct TargetInfo {
 pub struct Renderer {
     /// 设备层：instance / adapter / device / queue 都从这里借。
     gpu: GpuContext,
-    /// 有窗口时才有 surface。无头模式下画面只落在 `scene_color` 上。
+    /// 有窗口时才有 surface。无头模式下画面只落在场景颜色目标上。
     surface: Option<wgpu::Surface<'static>>,
     config: Option<wgpu::SurfaceConfiguration>,
     target: TargetInfo,
@@ -78,12 +76,9 @@ pub struct Renderer {
     shading_sampler: wgpu::Sampler,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
-    /// 场景颜色先画到这里，再由 blit pass 搬到 surface。
-    scene_color: wgpu::Texture,
-    scene_color_view: wgpu::TextureView,
-    /// 开启 MSAA 时的多重采样渲染目标；单采样时为空，场景直接画进 `scene_color`。
-    scene_msaa: Option<wgpu::Texture>,
-    scene_msaa_view: Option<wgpu::TextureView>,
+    /// 场景颜色目标：内部按采样数决定要不要多重采样附件，
+    /// 解析后的单采样结果同时供 blit、回读与截图使用。
+    scene_target: ColorTarget,
     blit_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
     blit_pipeline: wgpu::RenderPipeline,
@@ -415,23 +410,11 @@ impl Renderer {
         let depth_texture = create_depth_texture(&device, width, height, samples);
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // 离屏颜色目标 + 搬运管线：渲染先落到自己的颜色纹理，再 blit 到 surface。
-        // 开 MSAA 时这里是多重采样目标，场景画完后解析进 `scene_color`（单采样、可采样、
-        // 可回读）；关闭时场景直接画进 `scene_color`。
-        // 无头模式下这条链停在 `scene_color` 上，回读与截图都从它取数据。
-        let scene_msaa = if samples > 1 {
-            Some(create_scene_color(&device, width, height, format, samples))
-        } else {
-            None
-        };
-        let scene_msaa_view = scene_msaa
-            .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
-        let scene_color = match scene_msaa.is_some() {
-            true => create_resolve_target(&device, width, height, format),
-            false => create_scene_color(&device, width, height, format, 1),
-        };
-        let scene_color_view = scene_color.create_view(&wgpu::TextureViewDescriptor::default());
+        // 场景颜色目标 + 搬运管线：渲染先落到自己的颜色纹理，再 blit 到 surface。
+        // 开 MSAA 时场景画进多重采样附件，pass 结束时解析进单采样结果；
+        // 关闭时场景直接画进单采样纹理。无头模式这条链停在场景目标上，
+        // 回读与截图都从它取数据。
+        let scene_target = ColorTarget::new(&device, width, height, format, samples);
         let blit_layout = blit_bind_group_layout(&device);
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("blit sampler"),
@@ -449,7 +432,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&scene_color_view),
+                    resource: wgpu::BindingResource::TextureView(scene_target.view()),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -481,10 +464,7 @@ impl Renderer {
             shading_sampler,
             depth_texture,
             depth_view,
-            scene_color,
-            scene_color_view,
-            scene_msaa,
-            scene_msaa_view,
+            scene_target,
             blit_layout,
             blit_sampler,
             blit_pipeline,
@@ -624,28 +604,7 @@ impl Renderer {
         self.depth_view = self
             .depth_texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.scene_msaa = if samples > 1 {
-            Some(create_scene_color(
-                self.gpu.device(),
-                width,
-                height,
-                format,
-                samples,
-            ))
-        } else {
-            None
-        };
-        self.scene_msaa_view = self
-            .scene_msaa
-            .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
-        self.scene_color = match self.scene_msaa.is_some() {
-            true => create_resolve_target(self.gpu.device(), width, height, format),
-            false => create_scene_color(self.gpu.device(), width, height, format, 1),
-        };
-        self.scene_color_view = self
-            .scene_color
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.scene_target = ColorTarget::new(self.gpu.device(), width, height, format, samples);
         self.blit_bind_group = self
             .gpu
             .device()
@@ -655,7 +614,7 @@ impl Renderer {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.scene_color_view),
+                        resource: wgpu::BindingResource::TextureView(self.scene_target.view()),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -729,23 +688,19 @@ impl Renderer {
         }
     }
 
-    /// 把整帧场景画进离屏颜色目标（深度 prepass / 描边 / 不透明 / 透明 / FPS）。
-    fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder) {
+    /// 把整帧场景画进给定的颜色目标（深度 prepass / 描边 / 不透明 / 透明 / FPS）。
+    ///
+    /// 目标由调用方决定：现在只有场景这一张，加了后处理之后，第二遍 pass
+    /// 也走同一个入口，把数据画到另一张目标上。
+    fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder, target: &ColorTarget) {
         // 透明分组跨实例统一排序：一个实例的近处透明面必须排在另一个实例的远处透明面之后。
         let transparent_draws =
             transparent_draw_order(&self.meshes, &self.instances, self.camera.eye());
 
-        // 开 MSAA 时画进多重采样目标，同时指定解析目标：本 pass 结束时
-        // 硬件把多个样本平均进 `scene_color`，后面的 blit 与回读只看它。
-        let color_view = self
-            .scene_msaa_view
-            .as_ref()
-            .unwrap_or(&self.scene_color_view);
-        let resolve_target = if self.scene_msaa_view.is_some() {
-            Some(&self.scene_color_view)
-        } else {
-            None
-        };
+        // 开 MSAA 时画进多重采样附件，同时指定解析目标：本 pass 结束时
+        // 硬件把多个样本平均进单采样纹理，后面的 blit 与回读只看它。
+        let color_view = target.attachment_view();
+        let resolve_target = target.resolve_target();
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("mesh pass"),
@@ -882,7 +837,7 @@ impl Renderer {
 
     /// 只渲染到离屏颜色目标，不碰 surface。
     ///
-    /// 无头模式、截图与画面回归测试走这里；结果留在 `scene_color` 里，
+    /// 无头模式、截图与画面回归测试走这里；结果留在场景目标里，
     /// 由回读接口取走。
     pub fn render_offscreen(&mut self) -> Result<()> {
         self.prepare_frame();
@@ -892,7 +847,7 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("offscreen frame encoder"),
                 });
-        self.encode_scene(&mut encoder);
+        self.encode_scene(&mut encoder, &self.scene_target);
         self.gpu.queue().submit(Some(encoder.finish()));
         Ok(())
     }
@@ -941,7 +896,7 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("frame encoder"),
                 });
-        self.encode_scene(&mut encoder);
+        self.encode_scene(&mut encoder, &self.scene_target);
         self.encode_blit(&mut encoder, &view_texture);
 
         self.gpu.queue().submit(Some(encoder.finish()));
@@ -981,7 +936,7 @@ impl Renderer {
                 });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.scene_color,
+                texture: self.scene_target.texture(),
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1075,7 +1030,7 @@ impl Renderer {
         // 用编码器级时间戳把整段场景包起来：不依赖某个 render pass 的首尾，
         // 后面加 pass 或换帧结构都不用改这里。
         encoder.write_timestamp(&timer.query_set, 0);
-        self.encode_scene(&mut encoder);
+        self.encode_scene(&mut encoder, &self.scene_target);
         encoder.write_timestamp(&timer.query_set, 1);
         encoder.resolve_query_set(&timer.query_set, 0..2, &timer.resolve, 0);
         encoder.copy_buffer_to_buffer(&timer.resolve, 0, &timer.readback, 0, 16);

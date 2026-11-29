@@ -3,6 +3,7 @@ pub mod backend;
 pub mod camera;
 pub mod capture;
 mod fps;
+mod frame;
 pub mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod import;
