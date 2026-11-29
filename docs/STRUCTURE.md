@@ -29,7 +29,8 @@ app-desktop / app-web / app-android / app-apple
 |---|---|---|
 | `gpu.rs` / `backend.rs` | 拿到设备、按能力申请特性、后端名 | `GpuContext` |
 | `renderer/` | 一个 `Renderer` 的全部行为 | `Renderer` |
-| `renderer/mod.rs` | 字段、构造与目标重建、帧编排、场景增删、杂项接口 | — |
+| `renderer/mod.rs` | 字段、帧编排、场景增删、杂项接口 | — |
+| `renderer/build.rs` | 构造：设备特性、管线布局、目标与阴影图、blit/tonemap 绑定 | `GpuTimer`、`TargetInfo` |
 | `renderer/encode.rs` | 一帧里编码什么：阴影 → 场景 → blit → tonemap | — |
 | `renderer/readback.rs` | 从 GPU 取数据：RGBA8、HDR 浮点、阴影深度、截图、计时 | `half_to_f32` |
 | `scene.rs` | 场景数据的 GPU 侧形态：网格资源、实例、光照 uniform | `GpuMesh`、`Instance`、`Light` |
