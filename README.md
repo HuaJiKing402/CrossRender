@@ -82,22 +82,23 @@ rendered 5 frames
 
 > 若本地 `~/.cargo/config.toml` 里配了 `rustc-wrapper = "sccache"` 但机器上没装 sccache，构建会报 `program not found`。临时清空即可：`RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= cargo build`。
 
-测试：
+测试分两步跑，内核与插件各测各的：
 
 ```bash
-cargo test --workspace
+cargo test -p renderer-core    # 内核，47 个：不含任何 MMD 依赖
+cargo test -p mmd              # 插件，9 个：PMX/VMD 解析、toon 表与后端
 ```
 
-覆盖 OBJ 解析、内置网格、骨骼蒙皮、相机、FPS 统计、渐变轴向检测、PMX/VMD 解析、toon 后端、画面回读与像素封装、黄金图回归、GPU 计时契约，以及一个 Vulkan 适配器冒烟测试。
+内核的依赖图里没有 `mmd`（`cargo tree -p renderer-core -e normal,dev,build` 里搜不到它），所以内核的用例不会因为插件改动而红，插件坏了也不会拖住内核的门禁。内核这一侧覆盖 OBJ/glTF 解析、内置网格、骨骼蒙皮、相机、FPS 统计、节点树、光源列表、视锥剔除、画面回读与像素封装、黄金图回归、GPU 计时契约，以及一个 Vulkan 适配器冒烟测试；PMX/VMD 与 toon 的用例都在 `mmd` 里。
 
 ### 验证与回归
 
-一个命令跑完格式、lint、构建、测试：
+一个命令跑完格式、lint、构建、分层约束、内核测试、插件测试：
 
 ```powershell
 pwsh -File scripts/check.ps1              # 全部
 pwsh -File scripts/check.ps1 -SkipTests   # 没有 GPU 的机器上跳过画面测试
-pwsh -File scripts/check.ps1 -UpdateGolden  # 改了着色后重生成基线图
+pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基线图
 ```
 
 | 手段 | 命令 | 判据 |
@@ -105,11 +106,15 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了着色后重生成基线图
 | 格式 | `cargo fmt --all --check` | 有差异即失败 |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | 任何 warning 即失败 |
 | 构建 | `cargo build --workspace` | — |
-| 单元/集成 | `cargo test --workspace` | 42 个测试 |
-| 多实例 | `cargo test -p renderer-core --test scene` | 加实例/加网格后画面必须多出内容，错下标必须报错 |
+| 分层约束 | `cargo tree -p renderer-core -e normal,dev,build` | 依赖图里出现 `mmd` 即失败 |
+| 内核测试 | `cargo test -p renderer-core` | 47 个测试 |
+| 插件测试 | `cargo test -p mmd` | 9 个测试 |
+| 多实例 | `cargo test -p renderer-core --test scene` | 加实例/加网格后画面必须多出内容，错下标必须报错，父节点移动必须带动子实例，视锥外实例必须被剔除且画面逐像素不变 |
 | 画面回归 | `cargo test -p renderer-core --test golden` | 平均通道差 ≤ 3，且单像素差 > 8 的占比 ≤ 1% |
 
 黄金图的基线是仓库里提交的 PNG（`tests/golden/`），由无头渲染生成：320×240、默认轨道相机再偏转成三分之四视角。改了着色确实该变画面时，用 `-UpdateGolden` 重生成，并把新图和代码一起提交、在提交信息里写清为什么变。
+
+内核的画面验收只看 OBJ 黄金图与 `renderer-core` 自己的集成测试；PMX 截图属于 `mmd` 与 app 层的验收，不参与内核的门禁。
 
 ---
 
@@ -237,7 +242,7 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 ## 已知限制
 
 1. 动画速度是名义值的 2 倍，且不循环（`clip.sample(elapsed * 60.0)` 而 VMD 是 30 fps 语义）。
-2. 光照方向 `(0.4, 0.8, 1.0)` 硬编码在 `toon.wgsl`，没有光源抽象。
+2. 光照只有方向光，最多 4 盏（uniform 里的定长数组）；第 0 盏决定 toon 色阶轴与高光，其余只叠颜色，没有逐光衰减、没有阴影。
 3. 没有阴影：无 shadow map、无自阴影。
 4. 颜色空间规则不统一：贴图按 sRGB 解码，材质色与顶点色当线性值直接用。
 5. 贴图无 mipmap、无压缩格式；14 张 800×800 在 debug 下启动约 9 秒。
@@ -246,7 +251,7 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 8. 每个材质一个 uniform buffer 与一个 bind group，材质数量上升后绑定开销线性增长。
 9. `cull Front` 对 PMX 双面薄片（`flags & 0x01`）无效，需要按材质分流管线。
 10. Web / Android / iOS 均未在本机验证。
-11. 实例是平铺列表：没有父子层级、没有视锥剔除、没有 LOD。`docs/` 全部滞后于代码。
+11. 实例有父子节点层级、有整实例级的视锥剔除，但没有逐材质分组剔除、没有 LOD。`docs/` 部分滞后于代码。
 12. GPU 计时在本机（RX 5700 XT / Vulkan）读回恒为 0，接口对外报「不可用」；换设备或驱动才能拿到真实数字。
 13. 黄金图基线是本机生成的，跨驱动的容差（平均差 3）刻意放宽，因此它对 1~2 级的颜色偏移不敏感。
 
@@ -256,10 +261,11 @@ pass 的顺序、管线 key 和绘制范围由 `pass::ScenePasses` 描述，`ren
 
 | 里程碑 | 版本 | 主题 | 核心交付 | 状态 |
 |---|---|---|---|---|
-| M0 | v0.8.0 | 可验证性 | 离屏读回、黄金图回归、`check` 脚本、GPU 计时 | **代码完成**（未打 tag） |
-| M1 | v0.9.0 | 内核与资源分层 | `GpuContext`、统一贴图表、`ShadingData::Toon`、骨骼精简、多网格/场景实例 | **代码完成**（未打 tag） |
-| M2 | v0.10.0 | MMD 插件化 | 导入器注册表、材质多 pass、着色扩展点、toon 整体下沉 mmd | **代码完成**（未打 tag） |
-| M3 | v0.11.0 | 场景与光照 | 节点树、光源、阴影、剔除、材质变体 | 未开始 |
+| M0 | v0.8.0 | 可验证性 | 离屏读回、黄金图回归、`check` 脚本、GPU 计时 | **完成**（tag `v0.8.0`） |
+| M1 | v0.9.0 | 内核与资源分层 | `GpuContext`、统一贴图表、`ShadingData::Toon`、骨骼精简、多网格/场景实例 | **完成**（tag `v0.9.0`） |
+| M2 | v0.10.0 | MMD 插件化 | 导入器注册表、材质多 pass、着色扩展点、toon 整体下沉 mmd | **完成**（tag `v0.10.0`） |
+| M2.5 | — | 帧图与后处理 | 颜色目标参数化、多 pass、HDR 中间目标与 tonemap | 进行中：目标参数化已完成，tonemap 未开始 |
+| M3 | v0.11.0 | 场景与光照 | 节点树、光源列表、视锥剔除、shadow map、材质变体 | 进行中：前三项已完成，shadow map 未开始 |
 | M4 | v0.12.0 | 资产与动画 | 异步加载、mipmap、压缩纹理、动画修正 | 未开始 |
 | M5 | v1.0.0 | 平台与发布 | 多平台验证、文档重写、版本与性能基线 | 未开始 |
 
