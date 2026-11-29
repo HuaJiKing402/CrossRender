@@ -16,6 +16,7 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     animation::AnimationClip,
+    cull::Aabb,
     material::create_material_state,
     model::{texture::TextureTable, Bone, MaterialGroup, Mesh},
     renderer_helpers::group_centers,
@@ -153,6 +154,8 @@ pub(crate) struct GpuMesh {
     groups: Vec<MaterialGroup>,
     /// 每个材质分组在**局部空间**的近似中心，实例排序时再乘变换。
     group_centers: Vec<Vec3>,
+    /// 局部空间的包围盒，视锥剔除用它判断这份资源要不要画。
+    bounds: Aabb,
     index_count: u32,
     material_bind_groups: Vec<wgpu::BindGroup>,
     material_transparent: Vec<bool>,
@@ -195,6 +198,7 @@ impl GpuMesh {
             shading,
         );
         let group_centers = group_centers(&mesh.vertices, &mesh.indices, &mesh.groups);
+        let bounds = Aabb::from_vertices(&mesh.vertices);
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mesh vertices"),
             contents: bytemuck::cast_slice(&mesh.vertices),
@@ -213,6 +217,7 @@ impl GpuMesh {
             bones: mesh.bones,
             groups: mesh.groups,
             group_centers,
+            bounds,
             index_count: mesh.indices.len() as u32,
             material_bind_groups: material_state.bind_groups,
             material_transparent: material_state.transparent,
@@ -294,6 +299,11 @@ impl GpuMesh {
             .get(group_index)
             .map(|center| transform.transform_point3(*center))
             .unwrap_or(Vec3::ZERO)
+    }
+
+    /// 局部空间的包围盒。
+    pub(crate) fn bounds(&self) -> Aabb {
+        self.bounds
     }
 
     /// 透明分组的索引。

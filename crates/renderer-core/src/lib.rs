@@ -2,6 +2,7 @@ pub mod animation;
 pub mod backend;
 pub mod camera;
 pub mod capture;
+mod cull;
 mod fps;
 mod frame;
 pub mod gpu;

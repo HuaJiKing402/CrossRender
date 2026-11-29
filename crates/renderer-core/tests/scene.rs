@@ -154,3 +154,70 @@ fn unknown_indices_are_rejected() {
     assert!(renderer.add_instance(7, Mat4::IDENTITY).is_err());
     assert!(renderer.set_instance_transform(9, Mat4::IDENTITY).is_err());
 }
+
+/// 挂在父节点下的实例：跟着父节点走，父节点一动它就动。
+#[test]
+fn a_child_instance_follows_its_parent_node() {
+    let mut renderer = headless("test_cube.obj");
+    let single = visible_pixels(&render(&mut renderer));
+    let parent = renderer.instance_node(0).expect("instance 0 has a node");
+
+    renderer
+        .add_instance_under(0, parent, Mat4::from_translation(Vec3::new(1.4, 0.0, 0.0)))
+        .expect("adding a child instance should work");
+    let paired = visible_pixels(&render(&mut renderer));
+    assert!(
+        paired > single,
+        "the child instance should add pixels: {single} -> {paired}"
+    );
+
+    // 父节点平移，两个实例一起挪：子实例的世界变换是父链乘积，不是自己那份局部值。
+    let before = render(&mut renderer);
+    renderer
+        .set_node_local(parent, Mat4::from_translation(Vec3::new(-1.4, 0.0, 0.0)))
+        .expect("moving the parent node should work");
+    let after = render(&mut renderer);
+    let mean = before
+        .channel_difference(&after)
+        .expect("frames should have the same size");
+    assert!(
+        mean > 1.0,
+        "moving the parent node should move both instances, mean delta was {mean:.2}"
+    );
+    assert_eq!(
+        renderer.instance_count(),
+        2,
+        "no instance should be dropped by the move"
+    );
+}
+
+/// 完全在视锥外的实例整份跳过：画面与只有可见实例时逐像素一致。
+#[test]
+fn an_offscreen_instance_is_culled() {
+    let mut renderer = headless("test_cube.obj");
+    let alone = render(&mut renderer);
+    assert_eq!(renderer.visible_instance_count(), 1);
+
+    renderer
+        .add_instance(0, Mat4::from_translation(Vec3::splat(400.0)))
+        .expect("adding a far instance should work");
+    let with_far = render(&mut renderer);
+
+    assert_eq!(
+        renderer.instance_count(),
+        2,
+        "the far instance stays in the scene"
+    );
+    assert_eq!(
+        renderer.visible_instance_count(),
+        1,
+        "the far instance should be culled"
+    );
+    let mean = alone
+        .channel_difference(&with_far)
+        .expect("frames should have the same size");
+    assert!(
+        mean == 0.0,
+        "a culled instance must not change a single pixel, mean delta was {mean:.4}"
+    );
+}

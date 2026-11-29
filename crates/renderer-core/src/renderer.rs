@@ -8,6 +8,7 @@ use crate::{
     backend::BACKEND_LABEL,
     camera::OrbitCamera,
     capture::FrameImage,
+    cull::Frustum,
     frame::ColorTarget,
     gpu::GpuContext,
     model::Mesh,
@@ -81,6 +82,8 @@ pub struct Renderer {
     nodes: NodeTree,
     /// 与 `instances` 一一对应的节点下标。
     instance_nodes: Vec<NodeId>,
+    /// 本帧通过视锥剔除的实例；与 `instances` 等长，四条 pass 都读它。
+    visible: Vec<bool>,
     sampler: wgpu::Sampler,
     shading_sampler: wgpu::Sampler,
     depth_texture: wgpu::Texture,
@@ -474,6 +477,7 @@ impl Renderer {
             instances: vec![first_instance],
             nodes,
             instance_nodes: vec![first_node],
+            visible: vec![true],
             sampler,
             shading_sampler,
             depth_texture,
@@ -776,6 +780,32 @@ impl Renderer {
             }
             instance.write_uniforms(queue, &frame, view_projection);
         }
+
+        // 视锥剔除：包围盒完全在视锥外的实例整份跳过，四条 pass 与透明排序共用这份结果。
+        let frustum = Frustum::from_view_projection(view_projection);
+        self.visible.clear();
+        for instance in &self.instances {
+            let visible = self
+                .meshes
+                .get(instance.mesh())
+                .map(|mesh| {
+                    mesh.bounds()
+                        .transformed(instance.transform())
+                        .intersects(&frustum)
+                })
+                .unwrap_or(false);
+            self.visible.push(visible);
+        }
+    }
+
+    /// 本帧这个实例是否通过视锥剔除；还没算过（第一帧之前）按可见处理。
+    fn is_visible(&self, instance: usize) -> bool {
+        self.visible.get(instance).copied().unwrap_or(true)
+    }
+
+    /// 本帧通过视锥剔除的实例数；上一帧的结果，供统计与调试用。
+    pub fn visible_instance_count(&self) -> usize {
+        self.visible.iter().filter(|visible| **visible).count()
     }
 
     /// 把整帧场景画进给定的颜色目标（深度 prepass / 描边 / 不透明 / 透明 / FPS）。
@@ -825,7 +855,10 @@ impl Renderer {
             match scene_pass.draw {
                 PassDraw::DepthPrepass => {
                     pass.set_pipeline(self.pipelines.get(scene_pass.pipeline));
-                    for instance in &self.instances {
+                    for (index, instance) in self.instances.iter().enumerate() {
+                        if !self.is_visible(index) {
+                            continue;
+                        }
                         let Some(mesh) = self.meshes.get(instance.mesh()) else {
                             continue;
                         };
@@ -838,7 +871,10 @@ impl Renderer {
                 }
                 PassDraw::OutlineGroups => {
                     pass.set_pipeline(self.pipelines.get(scene_pass.pipeline));
-                    for instance in &self.instances {
+                    for (index, instance) in self.instances.iter().enumerate() {
+                        if !self.is_visible(index) {
+                            continue;
+                        }
                         let Some(mesh) = self.meshes.get(instance.mesh()) else {
                             continue;
                         };
@@ -851,7 +887,10 @@ impl Renderer {
                 }
                 PassDraw::OpaqueGroups => {
                     // surface 类 pass：管线按材质后端逐组选。
-                    for instance in &self.instances {
+                    for (index, instance) in self.instances.iter().enumerate() {
+                        if !self.is_visible(index) {
+                            continue;
+                        }
                         let Some(mesh) = self.meshes.get(instance.mesh()) else {
                             continue;
                         };
@@ -871,6 +910,9 @@ impl Renderer {
                 PassDraw::TransparentGroupsOrdered => {
                     // 顺序是全局的，所以按 (实例, 分组) 直接画，不按实例分组循环。
                     for &(instance_index, group_index) in &transparent_draws {
+                        if !self.is_visible(instance_index) {
+                            continue;
+                        }
                         let Some(instance) = self.instances.get(instance_index) else {
                             continue;
                         };
