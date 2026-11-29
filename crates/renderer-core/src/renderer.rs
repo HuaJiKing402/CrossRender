@@ -11,6 +11,7 @@ use crate::{
     frame::ColorTarget,
     gpu::GpuContext,
     model::Mesh,
+    node::{NodeId, NodeTree},
     overlay::FpsOverlay,
     pass::{PassDraw, PassSet, ScenePasses},
     pipeline::{PipelineCache, PipelineKey, ShadingModel},
@@ -72,6 +73,10 @@ pub struct Renderer {
     meshes: Vec<GpuMesh>,
     /// 场景里的实例；不透明分组按这个顺序画，透明分组另按距离排序。
     instances: Vec<Instance>,
+    /// 变换层级：每个实例挂在一个节点上，世界变换由父链乘积决定。
+    nodes: NodeTree,
+    /// 与 `instances` 一一对应的节点下标。
+    instance_nodes: Vec<NodeId>,
     sampler: wgpu::Sampler,
     shading_sampler: wgpu::Sampler,
     depth_texture: wgpu::Texture,
@@ -389,6 +394,9 @@ impl Renderer {
         )?;
         let required = PassSet::scene(first_mesh.has_outline());
         let first_instance = Instance::new(&device, &object_layout, 0, &first_mesh, Mat4::IDENTITY);
+        // 第一个实例也挂节点：场景里所有实例的变换都走同一条路径。
+        let mut nodes = NodeTree::new();
+        let first_node = nodes.add_root(Mat4::IDENTITY);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh pipeline layout"),
@@ -460,6 +468,8 @@ impl Renderer {
             light: [1.0, 1.0, 1.0, 1.0],
             meshes: vec![first_mesh],
             instances: vec![first_instance],
+            nodes,
+            instance_nodes: vec![first_node],
             sampler,
             shading_sampler,
             depth_texture,
@@ -517,6 +527,8 @@ impl Renderer {
         );
         let has_outline = uploaded.has_outline();
         self.meshes.push(uploaded);
+        let node = self.nodes.add_root(transform);
+        self.instance_nodes.push(node);
         self.instances.push(instance);
         if has_outline {
             self.ensure_scene_passes();
@@ -526,13 +538,56 @@ impl Renderer {
 
     /// 复制一份已有的资源，挂上独立变换——同模多实例不重复上传几何。
     pub fn add_instance(&mut self, mesh: usize, transform: Mat4) -> Result<usize> {
+        let node = self.nodes.add_root(transform);
+        self.push_instance(mesh, node, transform)
+    }
+
+    /// 把新实例挂到已有节点下面：世界变换跟着父节点走。
+    ///
+    /// 这是节点树存在的意义——给角色手里挂道具、给灯挂到转动的部件上，
+    /// 都只需要填一个父节点。
+    pub fn add_instance_under(
+        &mut self,
+        mesh: usize,
+        parent: NodeId,
+        local: Mat4,
+    ) -> Result<usize> {
+        let Some(node) = self.nodes.add_child(parent, local) else {
+            return Err(anyhow!("no node {}", parent.index()));
+        };
+        self.nodes.update_worlds();
+        let world = self.nodes.world(node).unwrap_or(local);
+        self.push_instance(mesh, node, world)
+    }
+
+    fn push_instance(&mut self, mesh: usize, node: NodeId, transform: Mat4) -> Result<usize> {
         let Some(resource) = self.meshes.get(mesh) else {
             return Err(anyhow!("no mesh with index {mesh}"));
         };
         let device = self.gpu.device();
         let instance = Instance::new(device, &self.object_layout, mesh, resource, transform);
         self.instances.push(instance);
+        self.instance_nodes.push(node);
         Ok(self.instances.len() - 1)
+    }
+
+    /// 实例所在节点；实例下标不存在时返回 `None`。
+    pub fn instance_node(&self, instance: usize) -> Option<NodeId> {
+        self.instance_nodes.get(instance).copied()
+    }
+
+    /// 节点的世界变换（父链乘积）。
+    pub fn node_world(&self, node: NodeId) -> Option<Mat4> {
+        self.nodes.world(node)
+    }
+
+    /// 直接改节点的局部变换；挂在下游的实例与子节点会在下一帧跟上。
+    pub fn set_node_local(&mut self, node: NodeId, local: Mat4) -> Result<()> {
+        if !self.nodes.set_local(node, local) {
+            return Err(anyhow!("no node {}", node.index()));
+        }
+        self.sync_instance_transforms();
+        Ok(())
     }
 
     pub fn mesh_count(&self) -> usize {
@@ -551,13 +606,26 @@ impl Renderer {
         self.light = light;
     }
 
-    /// 改一个实例的变换；下一帧生效。
+    /// 改一个实例的变换（写的是它所在节点的局部变换）；下一帧生效。
+    ///
+    /// 实例若挂在父节点下，这里改的是相对父节点的局部值。
     pub fn set_instance_transform(&mut self, instance: usize, transform: Mat4) -> Result<()> {
-        let Some(target) = self.instances.get_mut(instance) else {
+        let Some(node) = self.instance_nodes.get(instance).copied() else {
             return Err(anyhow!("no instance with index {instance}"));
         };
-        target.set_transform(transform);
-        Ok(())
+        self.set_node_local(node, transform)
+    }
+
+    /// 让实例的世界变换跟上节点树。
+    ///
+    /// 父节点动过、或者挂了新子节点之后调用；每帧 `prepare_frame` 里也会走一遍。
+    fn sync_instance_transforms(&mut self) {
+        self.nodes.update_worlds();
+        for (instance, node) in self.instances.iter_mut().zip(&self.instance_nodes) {
+            if let Some(world) = self.nodes.world(*node) {
+                instance.set_transform(world);
+            }
+        }
     }
 
     /// 给单个实例挂动画（`None` 表示回到静止姿态）；同模的另一实例不受影响。
@@ -649,6 +717,10 @@ impl Renderer {
     ///
     /// 有窗口与无头两条渲染路径共用这一段，它们只差最后往哪里提交。
     fn prepare_frame(&mut self) {
+        // 节点树的世界变换先落地，实例的世界矩阵从它取；父节点动过的话
+        // 这一处就把子实例一起带上了。
+        self.sync_instance_transforms();
+
         let now = Instant::now();
         if let Some(overlay) = &mut self.fps_overlay {
             overlay.tick(now);

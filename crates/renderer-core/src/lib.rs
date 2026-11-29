@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod import;
 mod material;
 pub mod model;
+mod node;
 mod overlay;
 mod pass;
 mod pipeline;
@@ -21,6 +22,7 @@ pub mod skinning;
 pub use camera::OrbitCamera;
 pub use capture::FrameImage;
 pub use gpu::GpuContext;
+pub use node::NodeId;
 
 pub use shading::{ShadingBackend, ShadingData, ShadingRegistry, Unlit, UnlitBackend};
 
