@@ -15,6 +15,7 @@ mod node;
 mod overlay;
 mod pass;
 mod pipeline;
+mod present;
 pub mod renderer;
 mod renderer_helpers;
 mod scene;
@@ -26,6 +27,7 @@ pub use camera::OrbitCamera;
 pub use capture::FrameImage;
 pub use gpu::GpuContext;
 pub use node::NodeId;
+pub use present::{PresentFrame, PresentOverlay};
 
 pub use lit::{apply_lit, Lit, LitBackend};
 pub use shading::{ShadingBackend, ShadingData, ShadingRegistry, Unlit, UnlitBackend};

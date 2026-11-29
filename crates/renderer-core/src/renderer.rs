@@ -16,6 +16,7 @@ use crate::{
     overlay::FpsOverlay,
     pass::{PassDraw, PassLayouts, PassSet, ScenePasses},
     pipeline::{PipelineCache, PipelineKey, ShadingModel},
+    present::{PresentFrame, PresentOverlay},
     renderer_helpers::{blit_bind_group_layout, create_blit_pipeline, create_depth_texture},
     scene::{
         transparent_draw_order, validate_mesh, FrameUniforms, GpuMesh, Instance, Light, Lighting,
@@ -1081,6 +1082,15 @@ impl Renderer {
     }
 
     pub fn render_frame(&mut self) -> Result<()> {
+        self.render_frame_inner(None)
+    }
+
+    /// 在场景 blit 后编码应用层叠加，仍由本方法统一 submit 与 present。
+    pub fn render_frame_with_overlay(&mut self, overlay: &mut dyn PresentOverlay) -> Result<()> {
+        self.render_frame_inner(Some(overlay))
+    }
+
+    fn render_frame_inner(&mut self, overlay: Option<&mut dyn PresentOverlay>) -> Result<()> {
         // 无 surface 时退化为无头渲染，调用方不必区分两种模式。
         if self.surface.is_none() {
             return self.render_offscreen();
@@ -1126,6 +1136,16 @@ impl Renderer {
                 });
         self.encode_scene(&mut encoder, &self.scene_target);
         self.encode_blit(&mut encoder, &view_texture);
+        if let Some(overlay) = overlay {
+            overlay.encode(PresentFrame {
+                device: self.gpu.device(),
+                queue: self.gpu.queue(),
+                encoder: &mut encoder,
+                target: &view_texture,
+                format: self.target.format,
+                size: (self.target.width, self.target.height),
+            })?;
+        }
 
         self.gpu.queue().submit(Some(encoder.finish()));
         self.gpu.queue().present(frame);
@@ -1470,6 +1490,27 @@ impl Renderer {
             return;
         };
         instance.apply_pose(self.gpu.queue(), resource.bones(), pose);
+    }
+
+    /// 应用层叠加器初始化时所需的只读设备上下文。
+    pub fn gpu(&self) -> &GpuContext {
+        &self.gpu
+    }
+
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target.format
+    }
+
+    pub fn target_size(&self) -> (u32, u32) {
+        (self.target.width, self.target.height)
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        self.target.samples
+    }
+
+    pub fn gpu_timing_supported(&self) -> bool {
+        self.gpu_timer.is_some()
     }
 
     pub fn instance(&self) -> &wgpu::Instance {
