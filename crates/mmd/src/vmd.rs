@@ -123,5 +123,7 @@ pub fn parse_vmd(bytes: &[u8]) -> Result<AnimationClip> {
         bone_tracks,
         morph_tracks,
         name,
+        // VMD 的时间基准就是 30 fps：第 n 帧对应 n/30 秒。
+        frame_rate: 30.0,
     })
 }

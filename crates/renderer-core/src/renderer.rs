@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use glam::{Mat3, Mat4, Vec3};
 
 use crate::{
-    animation::AnimationClip,
+    animation::{AnimationClip, LoopMode},
     backend::BACKEND_LABEL,
     camera::OrbitCamera,
     capture::FrameImage,
@@ -102,6 +102,8 @@ pub struct Renderer {
     hdr_target: ColorTarget,
     /// 呈现目标（surface 格式、单采样）：tonemap 写这里，blit、回读与截图都看它。
     present_target: ColorTarget,
+    /// 动画播放到结尾之后的行为：循环（默认）或停在末帧。
+    animation_loop: LoopMode,
     /// 色调映射参数（曲线 + 曝光）与对应的 pass。
     tonemap: Tonemap,
     tonemap_pass: TonemapPass,
@@ -525,6 +527,7 @@ impl Renderer {
             depth_view,
             hdr_target,
             present_target,
+            animation_loop: LoopMode::default(),
             tonemap,
             tonemap_pass,
             blit_layout,
@@ -826,15 +829,17 @@ impl Renderer {
         };
 
         let queue = self.gpu.queue();
+        let loop_mode = self.animation_loop;
         let meshes = &self.meshes;
         for instance in &mut self.instances {
             let Some(resource) = meshes.get(instance.mesh()) else {
                 continue;
             };
             // 只有绑定了动画的实例才重算骨骼；其余保持静止姿态，省掉一次全量变换。
+            // 秒 → 帧的换算在 clip 里做（含 frame_rate 与结尾策略），这里只给秒数。
             let pose = instance
                 .animation()
-                .map(|clip| clip.sample(elapsed * 60.0, resource.bones()));
+                .map(|clip| clip.sample_at(elapsed, loop_mode, resource.bones()));
             if let Some(pose) = pose {
                 instance.apply_pose(queue, resource.bones(), &pose);
             }
@@ -1562,6 +1567,15 @@ impl Renderer {
         if let Some(instance) = self.instances.first_mut() {
             instance.set_animation(Some(clip));
         }
+    }
+
+    /// 结尾策略：`Loop`（默认）循环，`Once` 停在末帧。
+    pub fn set_animation_loop(&mut self, loop_mode: LoopMode) {
+        self.animation_loop = loop_mode;
+    }
+
+    pub fn animation_loop(&self) -> LoopMode {
+        self.animation_loop
     }
 
     /// 开启左上角 FPS 叠加；`font_path` 可指定 OpenType 字体文件。

@@ -2,7 +2,7 @@ use std::iter;
 
 use glam::Quat;
 use mmd::vmd::parse_vmd;
-use renderer_core::model::Bone;
+use renderer_core::{model::Bone, LoopMode};
 
 fn padded(bytes: &[u8], len: usize) -> Vec<u8> {
     bytes
@@ -62,4 +62,14 @@ fn parses_vmd_and_samples_rotation() {
 
     let end = clip.sample(30.0, &bones);
     assert!(end.rotations[&0].dot(Quat::IDENTITY).abs() > 0.999);
+}
+
+/// VMD 的时间基准是 30 fps：半秒必须是第 15 帧，而不是第 30 帧。
+#[test]
+fn vmd_runs_at_thirty_frames_per_second() {
+    let clip = parse_vmd(&vmd_bytes()).expect("VMD should parse");
+    assert_eq!(clip.frame_rate, 30.0);
+    assert_eq!(clip.last_frame(), 30);
+    assert!((clip.duration() - 1.0).abs() < 1.0e-6);
+    assert!((clip.frame_at(0.5, LoopMode::Loop) - 15.0).abs() < 1.0e-5);
 }

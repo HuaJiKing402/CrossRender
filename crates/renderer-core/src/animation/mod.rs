@@ -99,12 +99,36 @@ pub struct MorphKeyframe {
     pub weight: f32,
 }
 
+/// 播放到结尾之后的行为。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoopMode {
+    /// 到结尾回到第 0 帧继续播。动作文件的末帧通常就是首帧姿态，接缝看不出来。
+    #[default]
+    Loop,
+    /// 停在末帧不动。
+    Once,
+}
+
 /// 一段动作：骨骼轨道与表情轨道，按骨骼/表情名索引。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AnimationClip {
     pub bone_tracks: HashMap<String, Vec<BoneKeyframe>>,
     pub morph_tracks: HashMap<String, Vec<MorphKeyframe>>,
     pub name: String,
+    /// 关键帧的时间基准。VMD 是 30 fps；换别的来源时由装载器填。
+    pub frame_rate: f32,
+}
+
+impl Default for AnimationClip {
+    fn default() -> Self {
+        Self {
+            bone_tracks: HashMap::new(),
+            morph_tracks: HashMap::new(),
+            name: String::new(),
+            // 30 是动作文件最常见的基准，也是 VMD 的定义。
+            frame_rate: 30.0,
+        }
+    }
 }
 
 impl AnimationClip {
@@ -124,6 +148,55 @@ impl AnimationClip {
             pose.set_translation(index, sampled.position);
         }
         pose
+    }
+
+    /// 动作的末帧号：所有轨道里最大的那一帧。空动作按 0 处理。
+    pub fn last_frame(&self) -> u32 {
+        let bone = self
+            .bone_tracks
+            .values()
+            .filter_map(|track| track.last().map(|key| key.frame))
+            .max();
+        let morph = self
+            .morph_tracks
+            .values()
+            .filter_map(|track| track.last().map(|key| key.frame))
+            .max();
+        bone.into_iter().chain(morph).max().unwrap_or(0)
+    }
+
+    /// 动作时长（秒）。末帧号按 `frame_rate` 换算，不做取整。
+    pub fn duration(&self) -> f32 {
+        self.last_frame() as f32 / self.frame_rate.max(1.0)
+    }
+
+    /// 按"已经播放了多少秒"采样。
+    ///
+    /// 这一层负责把秒换成帧号，并处理结尾：`Loop` 用末帧号取模回到起点，
+    /// `Once` 停在末帧。调用方只需要给经过的秒数。
+    pub fn sample_at(&self, seconds: f32, loop_mode: LoopMode, bones: &[Bone]) -> Pose {
+        self.sample(self.frame_at(seconds, loop_mode), bones)
+    }
+
+    /// 秒 → 帧号的换算，单独暴露出来是为了能直接断言时间轴。
+    pub fn frame_at(&self, seconds: f32, loop_mode: LoopMode) -> f32 {
+        let frame = seconds.max(0.0) * self.frame_rate.max(1.0);
+        let last = self.last_frame() as f32;
+        if last <= 0.0 {
+            return 0.0;
+        }
+        match loop_mode {
+            // 末帧姿态等于首帧时，接缝看不出来；取模恰好落在 last 上就回到 0。
+            LoopMode::Loop => {
+                let period = last;
+                if frame >= period {
+                    frame % period
+                } else {
+                    frame
+                }
+            }
+            LoopMode::Once => frame.min(last),
+        }
     }
 }
 
@@ -196,5 +269,67 @@ mod tests {
 
         let sampled = sample_track(&[a, b], 5.0);
         assert!(sampled.position.x < 5.0);
+    }
+
+    fn two_key_clip() -> AnimationClip {
+        let mut clip = AnimationClip {
+            name: "test".into(),
+            ..Default::default()
+        };
+        let key = |frame: u32, x: f32| BoneKeyframe {
+            frame,
+            position: Vec3::new(x, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            interpolation: BoneInterpolation::default(),
+        };
+        clip.bone_tracks
+            .insert("root".into(), vec![key(0, 0.0), key(30, 30.0)]);
+        clip
+    }
+
+    #[test]
+    fn clips_default_to_thirty_frames_per_second() {
+        assert_eq!(AnimationClip::default().frame_rate, 30.0);
+    }
+
+    #[test]
+    fn seconds_become_frames_and_duration_follows_the_last_keyframe() {
+        let clip = two_key_clip();
+        assert_eq!(clip.last_frame(), 30);
+        assert!((clip.duration() - 1.0).abs() < 1.0e-6);
+        // 半秒 = 第 15 帧；这是"2 倍速"回归的判据。
+        assert!((clip.frame_at(0.5, LoopMode::Loop) - 15.0).abs() < 1.0e-5);
+        assert!((clip.frame_at(0.25, LoopMode::Once) - 7.5).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn loop_wraps_at_the_last_frame_while_once_holds_it() {
+        let clip = two_key_clip();
+        // 一整秒正好走到末帧：循环回到 0，单次停在末帧。
+        assert!((clip.frame_at(1.0, LoopMode::Loop) - 0.0).abs() < 1.0e-5);
+        assert!((clip.frame_at(1.0, LoopMode::Once) - 30.0).abs() < 1.0e-5);
+        // 越过末帧之后继续按周期绕。
+        assert!((clip.frame_at(1.5, LoopMode::Loop) - 15.0).abs() < 1.0e-5);
+        assert!((clip.frame_at(9.0, LoopMode::Once) - 30.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn sampling_by_seconds_matches_sampling_by_frame() {
+        let clip = two_key_clip();
+        let bones = [Bone {
+            name: "root".into(),
+            parent: None,
+            position: [0.0; 3],
+        }];
+        let by_seconds = clip.sample_at(0.5, LoopMode::Loop, &bones);
+        let by_frame = clip.sample(15.0, &bones);
+        assert_eq!(
+            by_seconds
+                .translations
+                .get(&0)
+                .copied()
+                .unwrap_or(Vec3::ZERO),
+            by_frame.translations.get(&0).copied().unwrap_or(Vec3::ZERO)
+        );
     }
 }

@@ -24,6 +24,7 @@ mod shadow;
 pub mod skinning;
 mod tonemap;
 
+pub use animation::{AnimationClip, LoopMode};
 pub use camera::OrbitCamera;
 pub use capture::FrameImage;
 pub use gpu::GpuContext;
