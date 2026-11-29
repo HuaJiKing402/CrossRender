@@ -183,7 +183,7 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 
 | crate | 职责 | 关键文件 |
 |---|---|---|
-| `renderer-core` | 平台无关内核：设备、surface、场景、管线、材质、pass、帧呈现 | `gpu.rs`、`scene.rs`、`renderer.rs`、`pass.rs`、`pipeline.rs`、`material.rs`、`frame.rs`、`tonemap.rs`、`model/texture.rs`、`model/bc1.rs`、`animation/mod.rs`、`renderer_helpers.rs` |
+| `renderer-core` | 平台无关内核：设备、surface、场景、管线、材质、pass、帧呈现 | `gpu.rs`、`renderer/`（`mod` / `encode` / `readback`）、`scene.rs`、`pass.rs`、`pipeline.rs`、`material.rs`、`frame.rs`、`tonemap.rs`、`model/texture/`（`mod` / `mips` / `upload`）、`model/bc1.rs`、`animation/mod.rs`、`renderer_helpers.rs` |
 | `mmd` | MMD 资源层：PMX / VMD 解析 + toon 着色后端 | `pmx.rs`、`vmd.rs`、`toon.rs` |
 | `app-desktop` | `winit` 窗口、输入、帧循环 | `main.rs` |
 | `app-web` | wasm32 + canvas | `lib.rs` |
@@ -191,6 +191,8 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 | `app-apple` | Apple 平台脚手架 | `main.rs` |
 
 依赖方向单向：`app-* → renderer-core`，`mmd → renderer-core`，内核不反向依赖任何格式。
+
+模块职责、目录约定与「新代码该放哪儿」的规则见 [`docs/STRUCTURE.md`](docs/STRUCTURE.md)；本文只讲能力与验收。
 
 关键版本：`wgpu 30.0.2`、`winit 0.30.13`、`glyphon 0.12`（依赖 `cosmic-text 0.19`）、`glam 0.29`。
 
