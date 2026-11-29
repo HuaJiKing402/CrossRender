@@ -221,6 +221,10 @@ impl Renderer {
                     features |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
                 }
             }
+            // 贴图块压缩：有就申请，没有就走 RGBA8（加载时会再看设备实际特性）。
+            if available.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+                features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+            }
             features
         })
         .await?;
@@ -1555,6 +1559,16 @@ impl Renderer {
             .iter()
             .map(|mesh| mesh.textures().diffuse().len())
             .sum()
+    }
+
+    /// 全部贴图占用的显存字节数（含 mip 链）。
+    pub fn texture_memory_bytes(&self) -> u64 {
+        self.meshes.iter().map(GpuMesh::texture_bytes).sum()
+    }
+
+    /// 其中有多少张贴图走了块压缩（BC1）。设备不支持 BC 时恒为 0。
+    pub fn compressed_texture_count(&self) -> usize {
+        self.meshes.iter().map(GpuMesh::compressed_textures).sum()
     }
 
     /// 第一份资源的骨骼数；骨骼是每个资源一份的。

@@ -103,6 +103,99 @@ pub fn detect_gradient(width: u32, height: u32, rgba: &[u8]) -> GradientSampling
     }
 }
 
+/// 设备是否启用了 BC 块压缩。特性必须由 `GpuContext` 显式申请过，
+/// 所以这里看的是 `device.features()`，不是适配器能力。
+pub fn bc1_available(device: &Device) -> bool {
+    device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+}
+
+/// 用 BC1 上传带 mip 链的贴图；尺寸不合块要求或压缩失败时返回 `None`。
+///
+/// mip 链在 BC 下只能缩到"还是 4 的整数倍"的那一层，再往下就不建了——
+/// 块压缩纹理的尺寸必须是块尺寸的整数倍，补边会改变 UV 取到的像素。
+pub fn create_compressed_texture_with_mips(
+    device: &Device,
+    queue: &Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<Texture> {
+    let levels = super::bc1::bc1_mip_level_count(width, height);
+    if levels == 0 {
+        return None;
+    }
+    let chain = generate_mip_chain(width, height, rgba);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, mip) in chain.iter().take(levels as usize).enumerate() {
+        let image = super::bc1::encode_bc1(mip.width, mip.height, &mip.rgba)?;
+        let row_bytes = image.blocks_x * super::bc1::BC1_BLOCK_BYTES as u32;
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let mut padded = vec![0u8; (padded_row * image.blocks_y) as usize];
+        for block_row in 0..image.blocks_y {
+            let source = (block_row * row_bytes) as usize;
+            let destination = (block_row * padded_row) as usize;
+            padded[destination..destination + row_bytes as usize]
+                .copy_from_slice(&image.data[source..source + row_bytes as usize]);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(image.blocks_y),
+            },
+            wgpu::Extent3d {
+                width: mip.width,
+                height: mip.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    Some(texture)
+}
+
+/// 这张贴图实际占用的显存字节数（含所有 mip 层，按块压缩规则算）。
+pub(crate) fn texture_bytes(texture: &Texture) -> u64 {
+    let format = texture.format();
+    let block = format.block_copy_size(None).unwrap_or(4) as u64;
+    let mut total = 0u64;
+    let mut width = texture.width();
+    let mut height = texture.height();
+    for _ in 0..texture.mip_level_count() {
+        let texels = if format.is_compressed() {
+            (width.div_ceil(4) as u64) * (height.div_ceil(4) as u64) * block
+        } else {
+            width as u64 * height as u64 * block
+        };
+        total += texels;
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    total
+}
+
 fn padded_rgba(width: u32, height: u32, rgba: &[u8]) -> (Vec<u8>, u32) {
     let unpadded_row = width * 4;
     let row = (unpadded_row + 255) & !255;
@@ -345,18 +438,40 @@ fn load_textures(
                 let rgba = image.to_rgba8();
                 let alpha_max = rgba.pixels().map(|pixel| pixel[3]).max().unwrap_or(255);
                 let gradient = detect_gradient(rgba.width(), rgba.height(), rgba.as_raw());
-                (
+                let (width, height, pixels) = (rgba.width(), rgba.height(), rgba.as_raw().clone());
+                let texture = if bc1_available(device)
+                    && alpha_max == 255
+                    && super::bc1::bc1_supports(width, height)
+                {
+                    match create_compressed_texture_with_mips(
+                        device,
+                        queue,
+                        &format!("texture-{index}"),
+                        width,
+                        height,
+                        &pixels,
+                    ) {
+                        Some(texture) => texture,
+                        None => create_texture_with_mips(
+                            device,
+                            queue,
+                            &format!("texture-{index}"),
+                            width,
+                            height,
+                            &pixels,
+                        ),
+                    }
+                } else {
                     create_texture_with_mips(
                         device,
                         queue,
                         &format!("texture-{index}"),
-                        rgba.width(),
-                        rgba.height(),
-                        rgba.as_raw(),
-                    ),
-                    alpha_max,
-                    gradient,
-                )
+                        width,
+                        height,
+                        &pixels,
+                    )
+                };
+                (texture, alpha_max, gradient)
             }
             Err(error) => {
                 log::warn!(
@@ -372,6 +487,15 @@ fn load_textures(
             }
         };
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        log::debug!(
+            "texture {}: {:?} mips={} ({}×{}, alpha_max {})",
+            path,
+            texture.format(),
+            texture.mip_level_count(),
+            texture.width(),
+            texture.height(),
+            alpha_max
+        );
         slots.push(TextureSlot {
             label: path.clone(),
             texture,
@@ -417,6 +541,23 @@ impl TextureTable {
     /// 白色 1×1 贴图：采样得 1.0，用来表示"这一路不需要贴图"。
     pub fn white_view(&self) -> &TextureView {
         &self.white.view
+    }
+
+    /// 全部贴图占用的显存字节数（含 mip 层；块压缩按块大小算）。
+    pub fn memory_bytes(&self) -> u64 {
+        self.diffuse
+            .iter()
+            .chain(std::iter::once(&self.white))
+            .map(|slot| texture_bytes(&slot.texture))
+            .sum()
+    }
+
+    /// 其中有多少张走了块压缩。
+    pub fn compressed_count(&self) -> usize {
+        self.diffuse
+            .iter()
+            .filter(|slot| slot.texture.format().is_compressed())
+            .count()
     }
 }
 
@@ -494,7 +635,7 @@ mod tests {
 
     #[test]
     fn mip_chain_walks_down_to_one_by_one() {
-        let chain = generate_mip_chain(8, 4, &vec![128u8; 8 * 4 * 4]);
+        let chain = generate_mip_chain(8, 4, &[128u8; 8 * 4 * 4]);
         assert_eq!(chain.len(), 4);
         assert_eq!(
             chain

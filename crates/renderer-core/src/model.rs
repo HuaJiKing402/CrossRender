@@ -1,3 +1,4 @@
+pub mod bc1;
 pub mod gltf;
 pub mod obj;
 pub mod texture;

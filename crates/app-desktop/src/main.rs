@@ -294,6 +294,14 @@ impl ApplicationHandler for App {
             );
         }
 
+        // 贴图显存占用：压缩了多少张、总共占多少 MB。
+        println!(
+            "Textures: {} compressed of {}, {:.1} MiB",
+            renderer.compressed_texture_count(),
+            renderer.texture_count(),
+            renderer.texture_memory_bytes() as f64 / (1024.0 * 1024.0)
+        );
+
         let mut animation_panel = None;
         if let Some(path) = &self.vmd_path {
             let bytes = match std::fs::read(path) {

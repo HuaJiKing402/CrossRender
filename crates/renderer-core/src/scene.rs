@@ -242,6 +242,16 @@ impl GpuMesh {
         &self.textures
     }
 
+    /// 这份资源全部贴图占用的显存。
+    pub(crate) fn texture_bytes(&self) -> u64 {
+        self.textures.memory_bytes()
+    }
+
+    /// 其中有多少张贴图走了块压缩。
+    pub(crate) fn compressed_textures(&self) -> usize {
+        self.textures.compressed_count()
+    }
+
     pub(crate) fn bones(&self) -> &[Bone] {
         &self.bones
     }
