@@ -21,9 +21,7 @@ use crate::{
     pipeline::PipelineCache,
     present::{PresentFrame, PresentOverlay},
     renderer_helpers::{create_depth_texture, HDR_FORMAT},
-    scene::{
-        validate_mesh, FrameUniforms, GpuMesh, Instance, Light, Lighting, LEGACY_LIGHT_DIRECTION,
-    },
+    scene::{validate_mesh, FrameUniforms, GpuMesh, Instance, Light, Lighting},
     shading::ShadingRegistry,
     shadow::{fit_light_projection, ShadowMap},
     skinning::Pose,
@@ -302,16 +300,6 @@ impl Renderer {
 
     pub fn instance_count(&self) -> usize {
         self.instances.len()
-    }
-
-    /// 设置单盏方向光（rgb × 强度，a 忽略）；下一帧生效。
-    ///
-    /// 旧接口，等价于 `set_lights` 只给一盏灯，方向沿用旧版默认。
-    pub fn set_light(&mut self, light: [f32; 4]) {
-        self.lights = vec![Light::new(
-            LEGACY_LIGHT_DIRECTION,
-            Vec3::new(light[0], light[1], light[2]),
-        )];
     }
 
     /// 设置整份光源列表；超过 4 盏的部分会被丢掉。

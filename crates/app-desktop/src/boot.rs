@@ -117,9 +117,6 @@ pub(crate) fn create_scene(
     ))
     .map_err(|error| format!("renderer initialization failed: {error:#}"))?;
 
-    // MMD 的方向光约定：diffuse 先乘 0.6 再与 ambient 相加，避免亮面被 clamp。
-    renderer.set_light([0.6, 0.6, 0.6, 1.0]);
-
     let tonemap = tonemap_from_env();
     renderer.set_tonemap(tonemap);
     if tonemap != Tonemap::default() {
