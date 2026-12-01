@@ -6,11 +6,12 @@
 //! 参数键用命名空间区分归属：`core.*` 是内核通用项，`mmd.*` 是 MMD 扩展项。
 //! 内核不认识 `mmd.*` 的语义，只负责搬运与校验。
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use anyhow::{bail, Result};
 
-use crate::model::{Cull, OutlineStyle};
+use crate::model::{Cull, MaterialProfile, OutlineStyle};
+use crate::shading::{ShadingData, Unlit};
 
 /// 混合模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -280,6 +281,110 @@ impl MaterialIr {
     }
 }
 
+/// 内核通用参数的命名空间键。格式前端把通用材质字段填进这些键，
+/// 编译器据此还原 [crate::model::MaterialProfile] 的通用部分。
+pub const CORE_DIFFUSE: &str = "core.diffuse";
+pub const CORE_AMBIENT: &str = "core.ambient";
+pub const CORE_SPECULAR: &str = "core.specular";
+pub const CORE_SPECULAR_STRENGTH: &str = "core.specular_strength";
+pub const CORE_TEXTURE_INDEX: &str = "core.texture_index";
+
+/// 着色解码器：把材质 IR 里属于某个着色后端的参数还原成 [ShadingData]。
+///
+/// 这是 GPU 无关的纯数据扩展点：后端声明自己的 [MaterialSchema]，并负责把
+/// 命名空间参数（如 `mmd.*`）翻译回具体的着色参数类型。内核不认识这些键的语义。
+pub trait ShadingDecoder: Send + Sync {
+    /// 对应的着色后端名（与 [ShadingData::backend_name] 一致）。
+    fn shading_name(&self) -> &'static str;
+    /// 本后端接受的参数与贴图角色声明，用于编译期校验。
+    fn schema(&self) -> MaterialSchema {
+        MaterialSchema::default()
+    }
+    /// 从 IR 还原着色参数。
+    fn decode(&self, ir: &MaterialIr) -> Result<Box<dyn ShadingData>>;
+}
+
+/// 无光照解码器：没有可调参数，直接产出 [Unlit]。
+pub struct UnlitDecoder;
+
+impl ShadingDecoder for UnlitDecoder {
+    fn shading_name(&self) -> &'static str {
+        "unlit"
+    }
+
+    fn decode(&self, _ir: &MaterialIr) -> Result<Box<dyn ShadingData>> {
+        Ok(Box::new(Unlit))
+    }
+}
+
+/// 材质编译器：按着色名找到解码器，校验 schema，把 IR 编译成运行时材质。
+///
+/// 通用字段（`core.*` + 渲染状态）由内核统一还原；着色专用字段交给注册的解码器。
+/// 这样格式前端只产出 IR，内核与扩展各自解释自己那部分参数。
+#[derive(Default)]
+pub struct MaterialCompiler {
+    decoders: HashMap<String, Box<dyn ShadingDecoder>>,
+}
+
+impl MaterialCompiler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注册一个着色解码器。
+    pub fn register(&mut self, decoder: Box<dyn ShadingDecoder>) {
+        self.decoders
+            .insert(decoder.shading_name().to_string(), decoder);
+    }
+
+    /// 把材质 IR 编译成 [MaterialProfile]。
+    pub fn compile(&self, ir: &MaterialIr) -> Result<MaterialProfile> {
+        let decoder = self
+            .decoders
+            .get(&ir.shading)
+            .ok_or_else(|| anyhow::anyhow!("没有注册着色解码器: {}", ir.shading))?;
+        ir.validate(&decoder.schema())?;
+        let shading = decoder.decode(ir)?;
+
+        let texture_index = match ir.params.get(CORE_TEXTURE_INDEX) {
+            Some(ParamValue::Int(index)) if *index >= 0 => Some(*index as usize),
+            _ => None,
+        };
+        Ok(MaterialProfile {
+            name: ir.name.clone(),
+            diffuse: param_vec4(&ir.params, CORE_DIFFUSE, [1.0, 1.0, 1.0, 1.0]),
+            ambient: param_vec3(&ir.params, CORE_AMBIENT, [0.0, 0.0, 0.0]),
+            specular: param_vec3(&ir.params, CORE_SPECULAR, [0.0, 0.0, 0.0]),
+            specular_strength: param_f32(&ir.params, CORE_SPECULAR_STRENGTH, 0.0),
+            texture_index,
+            outline: ir.state.outline.clone(),
+            cull: ir.state.cull,
+            shading: Some(shading),
+        })
+    }
+}
+
+fn param_vec4(params: &ParamTable, key: &str, default: [f32; 4]) -> [f32; 4] {
+    match params.get(key) {
+        Some(ParamValue::Vec4(value)) => *value,
+        _ => default,
+    }
+}
+
+fn param_vec3(params: &ParamTable, key: &str, default: [f32; 3]) -> [f32; 3] {
+    match params.get(key) {
+        Some(ParamValue::Vec3(value)) => *value,
+        _ => default,
+    }
+}
+
+fn param_f32(params: &ParamTable, key: &str, default: f32) -> f32 {
+    match params.get(key) {
+        Some(ParamValue::F32(value)) => *value,
+        _ => default,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +459,57 @@ mod tests {
         let mut ir = material();
         ir.textures.clear();
         assert!(ir.validate(&schema()).is_err());
+    }
+
+    #[test]
+    fn compile_default_unlit_matches_opaque() {
+        let mut compiler = MaterialCompiler::new();
+        compiler.register(Box::new(UnlitDecoder));
+        let compiled = compiler
+            .compile(&MaterialIr::new("default", "unlit"))
+            .expect("unlit should compile");
+        let opaque = MaterialProfile::opaque();
+        assert_eq!(compiled.name, opaque.name);
+        assert_eq!(compiled.diffuse, opaque.diffuse);
+        assert_eq!(compiled.ambient, opaque.ambient);
+        assert_eq!(compiled.specular, opaque.specular);
+        assert_eq!(compiled.specular_strength, opaque.specular_strength);
+        assert_eq!(compiled.texture_index, opaque.texture_index);
+        assert_eq!(compiled.cull, opaque.cull);
+        assert!(compiled.outline.is_none());
+        assert_eq!(
+            compiled.shading.as_ref().unwrap().backend_name(),
+            opaque.shading.as_ref().unwrap().backend_name()
+        );
+    }
+
+    #[test]
+    fn compile_maps_core_fields() {
+        let mut compiler = MaterialCompiler::new();
+        compiler.register(Box::new(UnlitDecoder));
+        let mut ir = MaterialIr::new("body", "unlit");
+        ir.params
+            .insert(CORE_DIFFUSE, ParamValue::Vec4([0.2, 0.4, 0.6, 0.8]));
+        ir.params
+            .insert(CORE_AMBIENT, ParamValue::Vec3([0.1, 0.2, 0.3]));
+        ir.params
+            .insert(CORE_SPECULAR, ParamValue::Vec3([0.5, 0.5, 0.5]));
+        ir.params
+            .insert(CORE_SPECULAR_STRENGTH, ParamValue::F32(7.0));
+        ir.params.insert(CORE_TEXTURE_INDEX, ParamValue::Int(3));
+        ir.state.cull = Cull::Back;
+        let compiled = compiler.compile(&ir).unwrap();
+        assert_eq!(compiled.diffuse, [0.2, 0.4, 0.6, 0.8]);
+        assert_eq!(compiled.ambient, [0.1, 0.2, 0.3]);
+        assert_eq!(compiled.specular, [0.5, 0.5, 0.5]);
+        assert_eq!(compiled.specular_strength, 7.0);
+        assert_eq!(compiled.texture_index, Some(3));
+        assert_eq!(compiled.cull, Cull::Back);
+    }
+
+    #[test]
+    fn compile_rejects_unknown_shading() {
+        let compiler = MaterialCompiler::new();
+        assert!(compiler.compile(&MaterialIr::new("x", "nope")).is_err());
     }
 }

@@ -1,10 +1,12 @@
 use anyhow::{bail, Context, Result};
 use cross_types::import::ModelImporter;
-use cross_types::model::{
-    Bone, Cull, MaterialGroup, MaterialProfile, Mesh, MeshVertex, OutlineStyle,
+use cross_types::material_ir::{
+    MaterialIr, ParamValue, CORE_AMBIENT, CORE_DIFFUSE, CORE_SPECULAR, CORE_SPECULAR_STRENGTH,
+    CORE_TEXTURE_INDEX,
 };
+use cross_types::model::{Bone, Cull, MaterialGroup, Mesh, MeshVertex, OutlineStyle};
 
-use crate::toon::{RampSlot, SphereMap, SphereMode, ToonParams, BUILTIN_RAMP_COUNT};
+use crate::toon::{compiler, decode_params, params_from_pmx, ToonParams};
 
 /// 把 PMX 的 toon / sphere 字段翻译成通用的卡通着色参数。
 ///
@@ -13,29 +15,21 @@ use crate::toon::{RampSlot, SphereMap, SphereMode, ToonParams, BUILTIN_RAMP_COUN
 /// - `toon_reference == 0` 时索引指向模型贴图表，有些模型直接拿漫反射图当 ramp。
 /// - `toon_reference == 1` 时指向内置 toon01–10，越界时退到第一张。
 /// - sphere 索引为负表示没有环境球；混合方式 1 乘算、2 加算，其余视为关闭。
+///
+/// 实现走 IR 参数往返：先翻译成 `mmd.*` 参数，再解码回 [ToonParams]，
+/// 与材质编译路径共用同一套翻译/解码逻辑。
 pub fn toon_params(
     toon_reference: u8,
     toon_index: i32,
     environment_index: i64,
     sphere_mode: u8,
 ) -> ToonParams {
-    let ramp = if toon_index < 0 {
-        None
-    } else if toon_reference == 0 {
-        Some(RampSlot::Diffuse(toon_index as usize))
-    } else {
-        let index = (toon_index as usize).min(BUILTIN_RAMP_COUNT.saturating_sub(1));
-        Some(RampSlot::Builtin(index))
-    };
-    let sphere = usize::try_from(environment_index).ok().and_then(|index| {
-        let mode = match sphere_mode {
-            1 => SphereMode::Multiply,
-            2 => SphereMode::Add,
-            _ => return None,
-        };
-        Some(SphereMap { index, mode })
-    });
-    ToonParams { ramp, sphere }
+    decode_params(&params_from_pmx(
+        toon_reference,
+        toon_index,
+        environment_index,
+        sphere_mode,
+    ))
 }
 
 struct Reader<'a> {
@@ -295,6 +289,7 @@ pub fn load_pmx(bytes: &[u8], name: &str) -> Result<Mesh> {
     let mut materials = Vec::with_capacity(material_count as usize);
     let mut groups = Vec::with_capacity(material_count as usize);
     let mut surface_cursor = 0usize;
+    let compiler = compiler();
     for _ in 0..material_count {
         let name_local = reader.text(encoding)?;
         let name_universal = reader.text(encoding)?;
@@ -325,35 +320,40 @@ pub fn load_pmx(bytes: &[u8], name: &str) -> Result<Mesh> {
         }
 
         let material_index = materials.len();
-        materials.push(MaterialProfile {
-            name: if !name_universal.is_empty() {
-                name_universal
-            } else {
-                name_local
-            },
-            diffuse,
-            ambient,
-            specular,
-            specular_strength,
-            texture_index: usize::try_from(texture_index).ok(),
-            // PMX 的描边开关是 flags & 0x10；0x01 是双面标记（薄片、裙摆、发卡）。
-            // 双面材质不剔除背面，也不再画描边壳——壳的"外扩 + 只留背面"对薄片不成立。
-            outline: (flags & 0x10 != 0).then_some(OutlineStyle {
-                color: edge_color,
-                scale: edge_scale,
-            }),
-            cull: if flags & 0x01 != 0 {
-                Cull::None
-            } else {
-                Cull::Back
-            },
-            shading: Some(Box::new(toon_params(
-                toon_reference,
-                toon_index,
-                environment_index,
-                sphere_mode,
-            ))),
+        // 材质经 IR 编译：通用字段填 core.*，toon/sphere 填 mmd.*，
+        // 渲染状态（描边/剔除）进 state，最后交给编译器还原成运行时材质。
+        let name = if !name_universal.is_empty() {
+            name_universal
+        } else {
+            name_local
+        };
+        let mut ir = MaterialIr::new(name, "toon");
+        ir.params.insert(CORE_DIFFUSE, ParamValue::Vec4(diffuse));
+        ir.params.insert(CORE_AMBIENT, ParamValue::Vec3(ambient));
+        ir.params.insert(CORE_SPECULAR, ParamValue::Vec3(specular));
+        ir.params
+            .insert(CORE_SPECULAR_STRENGTH, ParamValue::F32(specular_strength));
+        if let Ok(index) = usize::try_from(texture_index) {
+            ir.params
+                .insert(CORE_TEXTURE_INDEX, ParamValue::Int(index as i32));
+        }
+        // PMX 的描边开关是 flags & 0x10；0x01 是双面标记（薄片、裙摆、发卡）。
+        // 双面材质不剔除背面，也不再画描边壳——壳的"外扩 + 只留背面"对薄片不成立。
+        ir.state.outline = (flags & 0x10 != 0).then_some(OutlineStyle {
+            color: edge_color,
+            scale: edge_scale,
         });
+        ir.state.cull = if flags & 0x01 != 0 {
+            Cull::None
+        } else {
+            Cull::Back
+        };
+        for (key, value) in
+            params_from_pmx(toon_reference, toon_index, environment_index, sphere_mode).iter()
+        {
+            ir.params.insert(key, value.clone());
+        }
+        materials.push(compiler.compile(&ir)?);
         groups.push(MaterialGroup {
             material_index,
             index_start: surface_cursor,

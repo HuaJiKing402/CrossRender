@@ -3,7 +3,8 @@
 //! 格式装载器（OBJ/glTF/PMX）产出这里的 [Mesh]；GPU 侧的缓冲与贴图资源
 //! 由 renderer-core 消费。材质 IR 见 [crate::material_ir]。
 
-use crate::shading::{ShadingData, Unlit};
+use crate::material_ir::{MaterialCompiler, MaterialIr, UnlitDecoder};
+use crate::shading::ShadingData;
 
 /// 引擎统一顶点格式：位置、法线、颜色。
 #[repr(C)]
@@ -106,18 +107,14 @@ impl Clone for MaterialProfile {
 
 impl MaterialProfile {
     /// 没有材质信息的格式（OBJ / glTF / 内置图形）使用的默认形态。
+    ///
+    /// 走材质 IR 编译：默认材质也是一份"unlit IR"，与格式前端同一条编译路径。
     pub fn opaque() -> Self {
-        Self {
-            name: "default".into(),
-            diffuse: [1.0, 1.0, 1.0, 1.0],
-            ambient: [0.0, 0.0, 0.0],
-            specular: [0.0, 0.0, 0.0],
-            specular_strength: 0.0,
-            texture_index: None,
-            outline: None,
-            cull: Cull::None,
-            shading: Some(Box::new(Unlit)),
-        }
+        let mut compiler = MaterialCompiler::new();
+        compiler.register(Box::new(UnlitDecoder));
+        compiler
+            .compile(&MaterialIr::new("default", "unlit"))
+            .expect("builtin unlit material must compile")
     }
 }
 
