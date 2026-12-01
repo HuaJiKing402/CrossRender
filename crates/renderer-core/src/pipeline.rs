@@ -10,21 +10,24 @@ use crate::renderer_helpers::{depth_state, depth_state_with, vertex_layout};
 const OUTLINE_SOURCE: &str = include_str!("shaders/outline.wgsl");
 const DEPTH_SOURCE: &str = include_str!("shaders/depth.wgsl");
 
-/// 着色器种类。主体颜色由着色后端按名提供，内核只额外固定 outline / depth 两条管线。
+/// 着色器种类。主体颜色由着色后端按名提供；outline / depth 是内核固定的两条管线，
+/// 但它们绑定的 group 1 材质布局随后端不同，所以也按后端名各建一条。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ShadingModel {
     /// 主体颜色：按着色后端名挑 WGSL。
     Surface(&'static str),
-    Outline,
-    Depth,
+    /// 描边壳：内核 WGSL，材质布局用该后端的。
+    Outline(&'static str),
+    /// 深度预通道：内核 WGSL，材质布局用该后端的。
+    Depth(&'static str),
 }
 
 impl ShadingModel {
     fn label(self) -> &'static str {
         match self {
             ShadingModel::Surface(name) => name,
-            ShadingModel::Outline => "outline",
-            ShadingModel::Depth => "depth",
+            ShadingModel::Outline(_) => "outline",
+            ShadingModel::Depth(_) => "depth",
         }
     }
 }
@@ -138,8 +141,8 @@ impl PipelineCache {
                 .surface_modules
                 .get(name)
                 .unwrap_or_else(|| panic!("surface shader module missing: {name}")),
-            ShadingModel::Outline => &self.outline,
-            ShadingModel::Depth => &self.depth,
+            ShadingModel::Outline(_) => &self.outline,
+            ShadingModel::Depth(_) => &self.depth,
         };
         let blend = match key.blend {
             BlendMode::Opaque => None,

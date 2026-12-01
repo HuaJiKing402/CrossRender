@@ -1,4 +1,4 @@
-use std::{path::Path, time::Instant};
+use std::{collections::HashMap, path::Path, time::Instant};
 
 use anyhow::{anyhow, Result};
 use glam::{Mat4, Vec3};
@@ -178,63 +178,9 @@ impl Renderer {
             ..Default::default()
         });
 
-        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("material bind group layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        // 材质布局由每个着色后端自带（需要哪些 binding 后端自己决定），
+        // 内核按后端名收齐，不再定死统一的六槽位。
+        let material_layouts = shading.material_layouts(&device);
 
         // 第一份资源 + 它的第一个实例（单位变换）。
         // "同模多实例"与"多网格"都是在这之后往 `meshes` / `instances` 里追加。
@@ -243,7 +189,7 @@ impl Renderer {
             &queue,
             mesh,
             texture_base_dir,
-            &material_layout,
+            &material_layouts,
             &sampler,
             &shading_sampler,
             &shading,
@@ -257,20 +203,30 @@ impl Renderer {
         // 阴影图先建：surface 管线的布局要把它的绑定组占位算进去。
         let shadow = ShadowMap::new(&device, &object_layout);
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mesh pipeline layout"),
-            bind_group_layouts: &[Some(&object_layout), Some(&material_layout)],
-            ..Default::default()
-        });
-        let surface_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("surface pipeline layout"),
-            bind_group_layouts: &[
-                Some(&object_layout),
-                Some(&material_layout),
-                Some(shadow.layout()),
-            ],
-            ..Default::default()
-        });
+        // 每个后端各有一套管线布局：group 0 每对象、group 1 用该后端自带的材质布局；
+        // surface 类再挂一组阴影（group 2）。描边 / 深度预通道用 base，surface 用 surface。
+        let mut base_layouts: HashMap<&'static str, wgpu::PipelineLayout> = HashMap::new();
+        let mut surface_layouts: HashMap<&'static str, wgpu::PipelineLayout> = HashMap::new();
+        for backend in shading.iter() {
+            let name = backend.name();
+            let material_layout = &material_layouts[name];
+            let base = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mesh pipeline layout"),
+                bind_group_layouts: &[Some(&object_layout), Some(material_layout)],
+                ..Default::default()
+            });
+            let surface = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("surface pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&object_layout),
+                    Some(material_layout),
+                    Some(shadow.layout()),
+                ],
+                ..Default::default()
+            });
+            base_layouts.insert(name, base);
+            surface_layouts.insert(name, surface);
+        }
 
         let mut pipelines = PipelineCache::new(&device, &shading);
         // 场景管线的颜色格式是 HDR 中间目标，与 surface 格式无关：呈现格式由
@@ -279,8 +235,8 @@ impl Renderer {
             &mut pipelines,
             &device,
             PassLayouts {
-                base: &pipeline_layout,
-                surface: &surface_layout,
+                base: &base_layouts,
+                surface: &surface_layouts,
             },
             HDR_FORMAT,
             required,
@@ -341,10 +297,10 @@ impl Renderer {
             },
             pipelines,
             scene_passes,
-            pipeline_layout,
-            surface_layout,
+            base_layouts,
+            surface_layouts,
             object_layout,
-            material_layout,
+            material_layouts,
             shading,
             lights: vec![Light::new(LEGACY_LIGHT_DIRECTION, Vec3::ONE)],
             meshes: vec![first_mesh],

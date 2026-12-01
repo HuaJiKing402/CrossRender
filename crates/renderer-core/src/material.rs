@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::{
     model::{texture::TextureTable, Cull, MaterialProfile},
     pipeline::CullMode,
-    shading::{ShadingBackend, ShadingData, ShadingRegistry, Unlit},
+    shading::{MaterialLayouts, ShadingBackend, ShadingData, ShadingRegistry, Unlit},
 };
 
 /// 每个材质的 GPU 绑定与透明/描边/剔除分类结果。
@@ -33,7 +33,7 @@ fn is_transparent(material: &MaterialProfile, textures: &TextureTable) -> bool {
 pub(crate) fn create_material_state(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
+    material_layouts: &MaterialLayouts,
     sampler: &wgpu::Sampler,
     shading_sampler: &wgpu::Sampler,
     textures: &TextureTable,
@@ -81,6 +81,11 @@ pub(crate) fn create_material_state(
             let shading_backend: &dyn ShadingBackend =
                 shading.get(data.backend_name()).unwrap_or_else(|| {
                     panic!("no shading backend registered: {}", data.backend_name())
+                });
+            let layout = material_layouts
+                .get(data.backend_name())
+                .unwrap_or_else(|| {
+                    panic!("no material layout for backend: {}", data.backend_name())
                 });
             shading_backend.material_bind_group(
                 device,

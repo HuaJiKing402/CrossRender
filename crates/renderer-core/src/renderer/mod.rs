@@ -1,4 +1,4 @@
-use std::{path::Path, time::Instant};
+use std::{collections::HashMap, path::Path, time::Instant};
 
 mod build;
 mod encode;
@@ -66,14 +66,15 @@ pub struct Renderer {
     pipelines: PipelineCache,
     /// 本帧的 pass 计划：顺序与每步的管线、绘制范围都在这里。
     scene_passes: ScenePasses,
-    /// 管线布局：group 0 每对象、group 1 材质；描边与深度预通道用它。
-    pipeline_layout: wgpu::PipelineLayout,
-    /// surface 类管线的布局：在上面两组之外再挂一组阴影（group 2）。
-    surface_layout: wgpu::PipelineLayout,
+    /// 管线布局（按后端名）：group 0 每对象、group 1 该后端自带的材质布局；
+    /// 描边与深度预通道用它。
+    base_layouts: HashMap<&'static str, wgpu::PipelineLayout>,
+    /// surface 类管线的布局（按后端名）：在上面两组之外再挂一组阴影（group 2）。
+    surface_layouts: HashMap<&'static str, wgpu::PipelineLayout>,
     /// group 0 的布局：每对象 uniform + 骨骼矩阵。
     object_layout: wgpu::BindGroupLayout,
-    /// group 1 的布局：材质 uniform 与贴图。
-    material_layout: wgpu::BindGroupLayout,
+    /// group 1 的材质布局（按后端名）：每个后端自带，内核不再共用单一布局。
+    material_layouts: crate::shading::MaterialLayouts,
     /// 着色后端注册表：决定有哪些 surface 管线与材质绑定。
     shading: ShadingRegistry,
     /// 场景里的方向光列表；第一盏决定 toon 色阶轴与高光方向，
@@ -215,7 +216,7 @@ impl Renderer {
             queue,
             mesh,
             texture_base_dir,
-            &self.material_layout,
+            &self.material_layouts,
             &self.sampler,
             &self.shading_sampler,
             &self.shading,
@@ -359,8 +360,8 @@ impl Renderer {
             &mut self.pipelines,
             self.gpu.device(),
             PassLayouts {
-                base: &self.pipeline_layout,
-                surface: &self.surface_layout,
+                base: &self.base_layouts,
+                surface: &self.surface_layouts,
             },
             HDR_FORMAT,
             required,

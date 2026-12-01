@@ -14,6 +14,8 @@
 //! `plan_passes` 是纯函数，把声明集合翻译成有序计划，可以单测；`build` 只负责
 //! 把计划里的每条管线 key 逐个 materialize 成真正可用的管线。
 
+use std::collections::HashMap;
+
 use wgpu::{PipelineLayout, TextureFormat};
 
 use crate::pipeline::{BlendMode, CullMode, DepthMode, PipelineCache, PipelineKey, ShadingModel};
@@ -71,14 +73,14 @@ pub(crate) struct ScenePasses {
     passes: Vec<ScenePass>,
 }
 
-/// 建管线要用的两套布局。
+/// 建管线要用的两套布局，按后端名索引。
 ///
 /// 深度预通道与描边只要 group 0 / group 1；surface 类还要在 group 2 上读阴影图，
-/// 所以不能共用一套布局——多挂一组而 shader 不声明，绑定组就必须跟着一起绑。
+/// 所以不能共用一套布局。材质布局如今由后端自带，因此每个后端各有一套 base/surface。
 #[derive(Clone, Copy)]
 pub(crate) struct PassLayouts<'a> {
-    pub base: &'a PipelineLayout,
-    pub surface: &'a PipelineLayout,
+    pub base: &'a HashMap<&'static str, PipelineLayout>,
+    pub surface: &'a HashMap<&'static str, PipelineLayout>,
 }
 
 impl ScenePasses {
@@ -98,23 +100,49 @@ impl ScenePasses {
         let passes = plan_passes(required)
             .into_iter()
             .flat_map(|pass| match pass.draw {
-                PassDraw::DepthPrepass | PassDraw::OutlineGroups => vec![ScenePass {
-                    label: pass.label,
-                    pipeline: cache.ensure(device, layouts.base, format, samples, pass.pipeline),
-                    draw: pass.draw,
-                }],
+                PassDraw::DepthPrepass | PassDraw::OutlineGroups => {
+                    // 描边 / 深度预通道也按后端各备一条：它们绑定的 group 1 材质布局
+                    // 随后端不同，绘制时按材质后端逐组选管线。
+                    for backend in registry.iter() {
+                        let name = backend.name();
+                        let shading = match pass.pipeline.shading {
+                            ShadingModel::Depth(_) => ShadingModel::Depth(name),
+                            ShadingModel::Outline(_) => ShadingModel::Outline(name),
+                            ShadingModel::Surface(_) => unreachable!("base pass uses surface key"),
+                        };
+                        let key = PipelineKey {
+                            shading,
+                            ..pass.pipeline
+                        };
+                        let layout = layouts
+                            .base
+                            .get(name)
+                            .unwrap_or_else(|| panic!("base layout missing: {name}"));
+                        cache.ensure(device, layout, format, samples, key);
+                    }
+                    vec![ScenePass {
+                        label: pass.label,
+                        pipeline: pass.pipeline,
+                        draw: pass.draw,
+                    }]
+                }
                 PassDraw::OpaqueGroups | PassDraw::TransparentGroupsOrdered => {
                     // surface 类 pass 的 `pipeline` 只存 blend/depth/color_write 模板，
                     // shading 与 cull 两个维度由绘制时按材质替换；这里把"每个后端 ×
                     // 每种剔除方式"的管线都备好——材质变体的代价就是组合数翻倍。
                     for backend in registry.iter() {
+                        let name = backend.name();
+                        let layout = layouts
+                            .surface
+                            .get(name)
+                            .unwrap_or_else(|| panic!("surface layout missing: {name}"));
                         for cull in [CullMode::None, CullMode::Back] {
                             let key = PipelineKey {
-                                shading: ShadingModel::Surface(backend.name()),
+                                shading: ShadingModel::Surface(name),
                                 cull,
                                 ..pass.pipeline
                             };
-                            cache.ensure(device, layouts.surface, format, samples, key);
+                            cache.ensure(device, layout, format, samples, key);
                         }
                     }
                     vec![ScenePass {
@@ -150,7 +178,7 @@ fn plan_passes(required: PassSet) -> Vec<ScenePass> {
         passes.push(ScenePass {
             label: "depth-prepass",
             pipeline: PipelineKey {
-                shading: ShadingModel::Depth,
+                shading: ShadingModel::Depth("unlit"),
                 blend: BlendMode::Opaque,
                 depth: DepthMode::WriteLess,
                 cull: CullMode::None,
@@ -161,7 +189,7 @@ fn plan_passes(required: PassSet) -> Vec<ScenePass> {
         passes.push(ScenePass {
             label: "outline",
             pipeline: PipelineKey {
-                shading: ShadingModel::Outline,
+                shading: ShadingModel::Outline("unlit"),
                 blend: BlendMode::Opaque,
                 depth: DepthMode::TestLessEqual,
                 cull: CullMode::Front,

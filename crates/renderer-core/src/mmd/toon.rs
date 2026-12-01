@@ -11,7 +11,7 @@ use std::{
 };
 
 use mmd::toon::{RampSlot, ToonParams, BUILTIN_RAMP_COUNT};
-use wgpu::{BindGroup, BindGroupLayout, Device, Queue, Sampler};
+use wgpu::{BindGroup, BindGroupEntry, BindGroupLayout, BindingResource, Device, Queue, Sampler};
 
 use crate::model::{
     texture::{
@@ -20,8 +20,8 @@ use crate::model::{
     MaterialProfile,
 };
 use crate::shading::{
-    build_material_bind_group, common_material_uniform, ShadingBackend, ShadingData,
-    ShadingRegistry,
+    common_material_uniform, material_uniform_buffer, sampler_entry, texture_entry, uniform_entry,
+    ShadingBackend, ShadingData, ShadingRegistry,
 };
 
 /// MMD 官方内置 toon01-toon10（32×32、24 位 BMP，取自 MMD 安装目录）。
@@ -213,6 +213,20 @@ impl ShadingBackend for ToonBackend {
         include_str!("toon.wgsl")
     }
 
+    fn material_layout(&self, device: &Device) -> BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("toon material layout"),
+            entries: &[
+                uniform_entry(0),
+                texture_entry(1),
+                sampler_entry(2),
+                texture_entry(3),
+                texture_entry(4),
+                sampler_entry(5),
+            ],
+        })
+    }
+
     fn material_bind_group(
         &self,
         device: &Device,
@@ -282,16 +296,37 @@ impl ShadingBackend for ToonBackend {
             }
         }
 
-        build_material_bind_group(
-            device,
+        let buffer = material_uniform_buffer(device, &uniform);
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("toon material bind group"),
             layout,
-            &uniform,
-            diffuse_view,
-            diffuse_sampler,
-            &ramp_view,
-            &sphere_view,
-            shading_sampler,
-        )
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(diffuse_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(diffuse_sampler),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&ramp_view),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::TextureView(&sphere_view),
+                },
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::Sampler(shading_sampler),
+                },
+            ],
+        })
     }
 }
 

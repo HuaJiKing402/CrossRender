@@ -1,26 +1,36 @@
 //! 着色扩展点：内核只定义 trait 与注册表，具体着色模型由后端实现。
 //!
 //! [ShadingData] 是材质携带的着色参数（trait object），[ShadingBackend] 提供对应的
-//! WGSL 源码与材质绑定构建逻辑。内核只认“这个材质用哪个后端”，不认识后端内部参数
-//! 的含义；换一种着色模型就是新 crate 实现这两个 trait 并注册进来，内核零改动。
+//! WGSL 源码、**自带的材质绑定布局**与绑定构建逻辑。内核不再定死统一的材质槽位：
+//! 每个后端声明自己需要哪些 binding，内核只按后端名挑管线与布局。
 
 use std::{collections::HashMap, path::Path};
 
-use wgpu::{util::DeviceExt, BindGroup, BindGroupLayout, Device, Queue, Sampler, TextureView};
+use wgpu::{
+    util::DeviceExt, BindGroup, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry,
+    BindingResource, Buffer, Device, Queue, Sampler, ShaderStages, TextureView,
+};
 
 use crate::model::{texture::TextureTable, MaterialProfile, MaterialUniform};
 
 // ShadingData / Unlit 是 GPU 无关词汇，已下沉到 cross-types；这里 re-export 保持路径稳定。
 pub use cross_types::shading::{ShadingData, Unlit};
 
-/// 着色后端：一种着色模型对应的 WGSL 与材质绑定构建。
+/// 按后端名索引的材质绑定布局表。每个后端自带一份，内核不再共用单一布局。
+pub(crate) type MaterialLayouts = HashMap<&'static str, BindGroupLayout>;
+
+/// 着色后端：一种着色模型对应的 WGSL、材质布局与绑定构建。
 pub trait ShadingBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// 主体颜色 pass 的 WGSL 源码。
     fn shader(&self) -> &'static str;
 
-    /// 为一个材质构建 group 1 的绑定组。
+    /// 本后端自带的 group 1 材质绑定布局。需要哪些 binding 由后端自己决定，
+    /// 内核据此为它建管线布局，不再强加统一的槽位。
+    fn material_layout(&self, device: &Device) -> BindGroupLayout;
+
+    /// 为一个材质构建 group 1 的绑定组；`layout` 即本后端 [Self::material_layout] 的产物。
     #[allow(clippy::too_many_arguments)]
     fn material_bind_group(
         &self,
@@ -72,6 +82,13 @@ impl ShadingRegistry {
     pub fn iter(&self) -> impl Iterator<Item = &dyn ShadingBackend> {
         self.backends.values().map(|backend| backend.as_ref())
     }
+
+    /// 为每个后端建一份材质布局，按名索引。
+    pub(crate) fn material_layouts(&self, device: &Device) -> MaterialLayouts {
+        self.iter()
+            .map(|backend| (backend.name(), backend.material_layout(device)))
+            .collect()
+    }
 }
 
 impl Default for ShadingRegistry {
@@ -80,7 +97,7 @@ impl Default for ShadingRegistry {
     }
 }
 
-/// 无光照后端。
+/// 无光照后端：只需要 uniform + 漫反射贴图 + 采样器三个 binding。
 pub struct UnlitBackend;
 
 impl ShadingBackend for UnlitBackend {
@@ -92,6 +109,13 @@ impl ShadingBackend for UnlitBackend {
         include_str!("shaders/unlit.wgsl")
     }
 
+    fn material_layout(&self, device: &Device) -> BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unlit material layout"),
+            entries: &[uniform_entry(0), texture_entry(1), sampler_entry(2)],
+        })
+    }
+
     fn material_bind_group(
         &self,
         device: &Device,
@@ -101,26 +125,35 @@ impl ShadingBackend for UnlitBackend {
         _shading: &dyn ShadingData,
         textures: &TextureTable,
         diffuse_sampler: &Sampler,
-        shading_sampler: &Sampler,
+        _shading_sampler: &Sampler,
         _base_dir: &Path,
         transparent: bool,
     ) -> BindGroup {
         let uniform = common_material_uniform(material, transparent);
+        let buffer = material_uniform_buffer(device, &uniform);
         let diffuse_view = material
             .texture_index
             .and_then(|index| textures.diffuse_slot(index))
             .map(|slot| &slot.view)
             .unwrap_or_else(|| textures.white_view());
-        build_material_bind_group(
-            device,
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unlit material bind group"),
             layout,
-            &uniform,
-            diffuse_view,
-            diffuse_sampler,
-            textures.white_view(),
-            textures.white_view(),
-            shading_sampler,
-        )
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(diffuse_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(diffuse_sampler),
+                },
+            ],
+        })
     }
 }
 
@@ -144,52 +177,54 @@ pub fn common_material_uniform(material: &MaterialProfile, transparent: bool) ->
     }
 }
 
-/// 用 6 个固定槽位（uniform / diffuse / sampler / extra0 / extra1 / shading sampler）
-/// 构建 group 1 材质绑定组。这是内核定死的通用布局，所有后端共用。
-#[allow(clippy::too_many_arguments)]
-pub fn build_material_bind_group(
-    device: &Device,
-    layout: &BindGroupLayout,
-    uniform: &MaterialUniform,
-    diffuse_view: &TextureView,
-    diffuse_sampler: &Sampler,
-    extra0: &TextureView,
-    extra1: &TextureView,
-    shading_sampler: &Sampler,
-) -> BindGroup {
-    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+/// 材质 uniform 缓冲：后端组装绑定组时复用。
+pub fn material_uniform_buffer(device: &Device, uniform: &MaterialUniform) -> Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("material uniform"),
         contents: bytemuck::bytes_of(uniform),
         usage: wgpu::BufferUsages::UNIFORM,
-    });
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("material bind group"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(diffuse_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(diffuse_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(extra0),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::TextureView(extra1),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: wgpu::BindingResource::Sampler(shading_sampler),
-            },
-        ],
     })
+}
+
+/// 布局积木：uniform binding（顶点 + 片元可见）。后端按需组合，不是固定槽位。
+pub fn uniform_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+/// 布局积木：可过滤的 2D 浮点贴图 binding（片元可见）。
+pub fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// 布局积木：过滤采样器 binding（片元可见）。
+pub fn sampler_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+/// 把 TextureView 包成绑定资源，后端组装 entries 时少写一点样板。
+pub fn view_resource(view: &TextureView) -> BindingResource<'_> {
+    BindingResource::TextureView(view)
 }

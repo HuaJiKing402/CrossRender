@@ -94,7 +94,6 @@ impl Renderer {
             log::trace!("scene pass: {}", scene_pass.label);
             match scene_pass.draw {
                 PassDraw::DepthPrepass => {
-                    pass.set_pipeline(self.pipelines.get(scene_pass.pipeline));
                     for (index, instance) in self.instances.iter().enumerate() {
                         if !self.is_visible(index) {
                             continue;
@@ -105,12 +104,17 @@ impl Renderer {
                         pass.set_bind_group(0, instance.bind_group(), &[]);
                         mesh.bind(&mut pass);
                         for (_, group) in mesh.opaque_groups() {
+                            pass.set_pipeline(self.pipelines.get(PipelineKey {
+                                shading: ShadingModel::Depth(
+                                    mesh.material_backend(group.material_index),
+                                ),
+                                ..scene_pass.pipeline
+                            }));
                             mesh.draw_group(&mut pass, group);
                         }
                     }
                 }
                 PassDraw::OutlineGroups => {
-                    pass.set_pipeline(self.pipelines.get(scene_pass.pipeline));
                     for (index, instance) in self.instances.iter().enumerate() {
                         if !self.is_visible(index) {
                             continue;
@@ -121,6 +125,12 @@ impl Renderer {
                         pass.set_bind_group(0, instance.bind_group(), &[]);
                         mesh.bind(&mut pass);
                         for (_, group) in mesh.outline_groups() {
+                            pass.set_pipeline(self.pipelines.get(PipelineKey {
+                                shading: ShadingModel::Outline(
+                                    mesh.material_backend(group.material_index),
+                                ),
+                                ..scene_pass.pipeline
+                            }));
                             mesh.draw_group(&mut pass, group);
                         }
                     }

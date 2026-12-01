@@ -10,11 +10,14 @@
 
 use std::path::Path;
 
-use wgpu::{BindGroup, BindGroupLayout, Device, Queue, Sampler};
+use wgpu::{BindGroup, BindGroupEntry, BindGroupLayout, BindingResource, Device, Queue, Sampler};
 
 use crate::{
     model::{texture::TextureTable, MaterialProfile},
-    shading::{build_material_bind_group, common_material_uniform, ShadingBackend, ShadingData},
+    shading::{
+        common_material_uniform, material_uniform_buffer, sampler_entry, texture_entry,
+        uniform_entry, ShadingBackend, ShadingData,
+    },
 };
 
 /// 受光着色参数。当前没有可调项，保留类型是为了和 [crate::shading::Unlit] 对齐。
@@ -47,6 +50,13 @@ impl ShadingBackend for LitBackend {
         include_str!("shaders/lit.wgsl")
     }
 
+    fn material_layout(&self, device: &Device) -> BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lit material layout"),
+            entries: &[uniform_entry(0), texture_entry(1), sampler_entry(2)],
+        })
+    }
+
     fn material_bind_group(
         &self,
         device: &Device,
@@ -56,26 +66,35 @@ impl ShadingBackend for LitBackend {
         _shading: &dyn ShadingData,
         textures: &TextureTable,
         diffuse_sampler: &Sampler,
-        shading_sampler: &Sampler,
+        _shading_sampler: &Sampler,
         _base_dir: &Path,
         transparent: bool,
     ) -> BindGroup {
         let uniform = common_material_uniform(material, transparent);
+        let buffer = material_uniform_buffer(device, &uniform);
         let diffuse_view = material
             .texture_index
             .and_then(|index| textures.diffuse_slot(index))
             .map(|slot| &slot.view)
             .unwrap_or_else(|| textures.white_view());
-        build_material_bind_group(
-            device,
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lit material bind group"),
             layout,
-            &uniform,
-            diffuse_view,
-            diffuse_sampler,
-            textures.white_view(),
-            textures.white_view(),
-            shading_sampler,
-        )
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(diffuse_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(diffuse_sampler),
+                },
+            ],
+        })
     }
 }
 

@@ -179,7 +179,7 @@ impl GpuMesh {
         queue: &wgpu::Queue,
         mesh: Mesh,
         texture_base_dir: &Path,
-        material_layout: &wgpu::BindGroupLayout,
+        material_layouts: &crate::shading::MaterialLayouts,
         sampler: &wgpu::Sampler,
         shading_sampler: &wgpu::Sampler,
         shading: &ShadingRegistry,
@@ -195,7 +195,7 @@ impl GpuMesh {
         let material_state = create_material_state(
             device,
             queue,
-            material_layout,
+            material_layouts,
             sampler,
             shading_sampler,
             &textures,
