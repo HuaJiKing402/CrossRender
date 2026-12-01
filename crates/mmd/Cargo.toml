@@ -4,13 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+# 纯解析前端：PMX/VMD 字节 → cross-types 的通用数据。不依赖 wgpu，也不依赖 renderer-core。
+# GPU 侧的 toon 后端在 renderer-core 的 "mmd" feature 模块里（core → mmd 单向依赖）。
 [dependencies]
-renderer-core = { path = "../renderer-core", default-features = false }
-wgpu.workspace = true
-image.workspace = true
+cross-types = { path = "../cross-types" }
 anyhow.workspace = true
 glam.workspace = true
 encoding_rs.workspace = true
-
-[dev-dependencies]
-renderer-core = { path = "../renderer-core", default-features = false, features = ["backend-vulkan"] }

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-renderer-core = { path = "../renderer-core", default-features = false, features = ["backend-vulkan"] }
+renderer-core = { path = "../renderer-core", default-features = false, features = ["backend-vulkan", "mmd"] }
 mmd = { path = "../mmd" }
 winit.workspace = true
 anyhow.workspace = true

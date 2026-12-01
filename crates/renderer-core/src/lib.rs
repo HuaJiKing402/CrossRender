@@ -10,6 +10,8 @@ pub mod gpu;
 pub mod import;
 mod lit;
 mod material;
+#[cfg(feature = "mmd")]
+pub mod mmd;
 pub mod model;
 mod node;
 mod overlay;

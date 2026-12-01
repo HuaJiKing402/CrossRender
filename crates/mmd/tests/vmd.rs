@@ -1,8 +1,8 @@
 use std::iter;
 
+use cross_types::{animation::LoopMode, model::Bone};
 use glam::Quat;
 use mmd::vmd::parse_vmd;
-use renderer_core::{model::Bone, LoopMode};
 
 fn padded(bytes: &[u8], len: usize) -> Vec<u8> {
     bytes

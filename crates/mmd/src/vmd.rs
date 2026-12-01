@@ -1,14 +1,14 @@
 //! VMD（Vocaloid Motion Data）解析：只负责字节 → `AnimationClip`。
 //!
-//! 采样、合并、应用姿态都在 `renderer_core::animation` 里，内核不认识 VMD。
+//! 采样、合并、应用姿态都在 `cross_types::animation` 里，内核不认识 VMD。
 
 use std::collections::HashMap;
 
 use anyhow::{bail, Result};
-use glam::{Quat, Vec3};
-use renderer_core::animation::{
+use cross_types::animation::{
     AnimationClip, BezierCurve, BoneInterpolation, BoneKeyframe, MorphKeyframe,
 };
+use glam::{Quat, Vec3};
 
 struct Cursor<'a> {
     data: &'a [u8],

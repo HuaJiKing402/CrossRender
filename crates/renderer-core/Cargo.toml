@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 cross-types = { path = "../cross-types" }
+mmd = { path = "../mmd", optional = true }
 wgpu.workspace = true
 anyhow.workspace = true
 log.workspace = true
@@ -21,6 +22,8 @@ backend-vulkan = ["wgpu/vulkan"]
 backend-metal = ["wgpu/metal"]
 backend-webgpu = ["wgpu/webgpu"]
 backend-gles = ["wgpu/gles"]
+# MMD 扩展：随核心一起编译的内置 toon 后端 + PMX/VMD 解析前端。
+mmd = ["dep:mmd"]
 
 [dev-dependencies]
 pollster.workspace = true

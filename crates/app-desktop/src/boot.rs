@@ -105,7 +105,7 @@ pub(crate) fn create_scene(
         .to_path_buf();
     // 内核只内置无光照后端；toon 着色后端由 MMD 插件注册。
     let mut shading = ShadingRegistry::with_builtin();
-    mmd::toon::register(&mut shading);
+    renderer_core::mmd::toon::register(&mut shading);
     let mut renderer = pollster::block_on(Renderer::new_with_mesh_and_textures(
         instance,
         surface,

@@ -1922,11 +1922,9 @@ name = "mmd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cross-types",
  "encoding_rs",
  "glam",
- "image",
- "renderer-core",
- "wgpu",
 ]
 
 [[package]]
@@ -2973,6 +2971,7 @@ dependencies = [
  "glyphon",
  "image",
  "log",
+ "mmd",
  "pollster",
  "wgpu",
 ]

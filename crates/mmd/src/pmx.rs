@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
-use renderer_core::import::ModelImporter;
-use renderer_core::model::{
+use cross_types::import::ModelImporter;
+use cross_types::model::{
     Bone, Cull, MaterialGroup, MaterialProfile, Mesh, MeshVertex, OutlineStyle,
 };
 
