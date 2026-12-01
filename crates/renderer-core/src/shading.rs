@@ -4,24 +4,14 @@
 //! WGSL 源码与材质绑定构建逻辑。内核只认“这个材质用哪个后端”，不认识后端内部参数
 //! 的含义；换一种着色模型就是新 crate 实现这两个 trait 并注册进来，内核零改动。
 
-use std::{any::Any, collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path};
 
 use wgpu::{util::DeviceExt, BindGroup, BindGroupLayout, Device, Queue, Sampler, TextureView};
 
 use crate::model::{texture::TextureTable, MaterialProfile, MaterialUniform};
 
-/// 材质携带的着色参数。
-///
-/// 这是一个 trait object：插件把它的着色参数塞进材质，内核按 [Self::backend_name]
-/// 找到对应后端，再把数据交回后端构建绑定。
-pub trait ShadingData: std::fmt::Debug + Send + Sync {
-    /// 着色后端名，内核据此挑选 WGSL 与材质绑定构建逻辑。
-    fn backend_name(&self) -> &'static str;
-    /// 供后端 downcast 回具体类型。
-    fn as_any(&self) -> &dyn Any;
-    /// 复制这份着色参数（trait object 的 Clone）。
-    fn clone_box(&self) -> Box<dyn ShadingData>;
-}
+// ShadingData / Unlit 是 GPU 无关词汇，已下沉到 cross-types；这里 re-export 保持路径稳定。
+pub use cross_types::shading::{ShadingData, Unlit};
 
 /// 着色后端：一种着色模型对应的 WGSL 与材质绑定构建。
 pub trait ShadingBackend: Send + Sync {
@@ -87,24 +77,6 @@ impl ShadingRegistry {
 impl Default for ShadingRegistry {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// 无光照着色：贴图 × 颜色 × 光强，不压明暗。
-#[derive(Clone, Debug, Default)]
-pub struct Unlit;
-
-impl ShadingData for Unlit {
-    fn backend_name(&self) -> &'static str {
-        "unlit"
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn clone_box(&self) -> Box<dyn ShadingData> {
-        Box::new(self.clone())
     }
 }
 

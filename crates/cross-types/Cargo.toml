@@ -1,0 +1,12 @@
+[package]
+name = "cross-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# 纯数据词汇 crate：不依赖 wgpu，GPU 无关。
+# renderer-core 与 mmd 共同依赖它，从而打破"核心 <-> 格式插件"的循环依赖。
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }

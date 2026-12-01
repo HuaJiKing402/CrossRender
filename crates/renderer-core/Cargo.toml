@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cross-types = { path = "../cross-types" }
 wgpu.workspace = true
 anyhow.workspace = true
 log.workspace = true

@@ -700,6 +700,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cross-types"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2958,6 +2967,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "cross-types",
  "glam",
  "gltf",
  "glyphon",
