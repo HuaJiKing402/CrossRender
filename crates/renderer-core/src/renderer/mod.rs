@@ -2,6 +2,7 @@ use std::{collections::HashMap, path::Path, time::Instant};
 
 mod build;
 mod encode;
+mod graph;
 mod readback;
 
 use anyhow::{anyhow, Result};
@@ -19,7 +20,7 @@ use crate::{
     overlay::FpsOverlay,
     pass::{PassLayouts, PassSet, ScenePasses},
     pipeline::PipelineCache,
-    present::{PresentFrame, PresentOverlay},
+    present::PresentOverlay,
     renderer_helpers::{create_depth_texture, HDR_FORMAT},
     scene::{validate_mesh, FrameUniforms, GpuMesh, Instance, Light, Lighting},
     shading::ShadingRegistry,
@@ -546,8 +547,8 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("offscreen frame encoder"),
                 });
-        self.encode_scene(&mut encoder, &self.hdr_target);
-        self.encode_tonemap(&mut encoder);
+        let fg = self.build_frame_graph(false)?;
+        self.execute_frame_graph(&mut encoder, &fg, None, &mut None)?;
         self.gpu.queue().submit(Some(encoder.finish()));
         Ok(())
     }
@@ -561,7 +562,7 @@ impl Renderer {
         self.render_frame_inner(Some(overlay))
     }
 
-    fn render_frame_inner(&mut self, overlay: Option<&mut dyn PresentOverlay>) -> Result<()> {
+    fn render_frame_inner(&mut self, mut overlay: Option<&mut dyn PresentOverlay>) -> Result<()> {
         // 无 surface 时退化为无头渲染，调用方不必区分两种模式。
         if self.surface.is_none() {
             return self.render_offscreen();
@@ -605,19 +606,8 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("frame encoder"),
                 });
-        self.encode_scene(&mut encoder, &self.hdr_target);
-        self.encode_tonemap(&mut encoder);
-        self.encode_blit(&mut encoder, &view_texture);
-        if let Some(overlay) = overlay {
-            overlay.encode(PresentFrame {
-                device: self.gpu.device(),
-                queue: self.gpu.queue(),
-                encoder: &mut encoder,
-                target: &view_texture,
-                format: self.target.format,
-                size: (self.target.width, self.target.height),
-            })?;
-        }
+        let fg = self.build_frame_graph(true)?;
+        self.execute_frame_graph(&mut encoder, &fg, Some(&view_texture), &mut overlay)?;
 
         self.gpu.queue().submit(Some(encoder.finish()));
         self.gpu.queue().present(frame);

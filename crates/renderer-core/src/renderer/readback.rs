@@ -284,8 +284,8 @@ impl Renderer {
         // 用编码器级时间戳把整段场景包起来：不依赖某个 render pass 的首尾，
         // 后面加 pass 或换帧结构都不用改这里。
         encoder.write_timestamp(&timer.query_set, 0);
-        self.encode_scene(&mut encoder, &self.hdr_target);
-        self.encode_tonemap(&mut encoder);
+        let fg = self.build_frame_graph(false)?;
+        self.execute_frame_graph(&mut encoder, &fg, None, &mut None)?;
         encoder.write_timestamp(&timer.query_set, 1);
         encoder.resolve_query_set(&timer.query_set, 0..2, &timer.resolve, 0);
         encoder.copy_buffer_to_buffer(&timer.resolve, 0, &timer.readback, 0, 16);

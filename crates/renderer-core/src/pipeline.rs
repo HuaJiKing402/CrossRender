@@ -148,10 +148,16 @@ impl PipelineCache {
             BlendMode::Opaque => None,
             BlendMode::AlphaBlend => Some(BlendState::ALPHA_BLENDING),
         };
-        let write_mask = if key.color_write {
-            ColorWrites::ALL
+        // nocolor（深度预通道）是真·无颜色目标：帧图里它是纯深度节点，pass 不挂
+        // 颜色附件，管线也不能声明颜色目标，否则 wgpu 校验附件格式不匹配。
+        let targets: Vec<Option<wgpu::ColorTargetState>> = if key.color_write {
+            vec![Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: ColorWrites::ALL,
+            })]
         } else {
-            ColorWrites::empty()
+            Vec::new()
         };
         let cull_mode = match key.cull {
             CullMode::None => None,
@@ -176,11 +182,7 @@ impl PipelineCache {
             fragment: Some(wgpu::FragmentState {
                 module,
                 entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend,
-                    write_mask,
-                })],
+                targets: &targets,
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {

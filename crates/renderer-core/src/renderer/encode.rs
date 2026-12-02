@@ -1,9 +1,4 @@
-use crate::{
-    frame::ColorTarget,
-    pass::PassDraw,
-    pipeline::{PipelineKey, ShadingModel},
-    scene::transparent_draw_order,
-};
+use crate::pipeline::{PipelineKey, ShadingModel};
 
 use super::Renderer;
 
@@ -46,152 +41,106 @@ impl Renderer {
         }
     }
 
-    /// 把整帧场景画进给定的颜色目标（深度 prepass / 描边 / 不透明 / 透明 / FPS）。
+    /// 深度预通道：不透明几何只写深度（per-backend Depth 管线）。
     ///
-    /// 目标由调用方决定：现在只有场景这一张，加了后处理之后，第二遍 pass
-    /// 也走同一个入口，把数据画到另一张目标上。
-    pub(super) fn encode_scene(&self, encoder: &mut wgpu::CommandEncoder, target: &ColorTarget) {
-        self.encode_shadow(encoder);
-
-        // 透明分组跨实例统一排序：一个实例的近处透明面必须排在另一个实例的远处透明面之后。
-        let transparent_draws =
-            transparent_draw_order(&self.meshes, &self.instances, self.camera.eye());
-
-        // 开 MSAA 时画进多重采样附件，同时指定解析目标：本 pass 结束时
-        // 硬件把多个样本平均进单采样纹理，后面的 blit 与回读只看它。
-        let color_view = target.attachment_view();
-        let resolve_target = target.resolve_target();
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mesh pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.02,
-                        g: 0.02,
-                        b: 0.06,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        for scene_pass in self.scene_passes.iter() {
-            log::trace!("scene pass: {}", scene_pass.label);
-            match scene_pass.draw {
-                PassDraw::DepthPrepass => {
-                    for (index, instance) in self.instances.iter().enumerate() {
-                        if !self.is_visible(index) {
-                            continue;
-                        }
-                        let Some(mesh) = self.meshes.get(instance.mesh()) else {
-                            continue;
-                        };
-                        pass.set_bind_group(0, instance.bind_group(), &[]);
-                        mesh.bind(&mut pass);
-                        for (_, group) in mesh.opaque_groups() {
-                            pass.set_pipeline(self.pipelines.get(PipelineKey {
-                                shading: ShadingModel::Depth(
-                                    mesh.material_backend(group.material_index),
-                                ),
-                                ..scene_pass.pipeline
-                            }));
-                            mesh.draw_group(&mut pass, group);
-                        }
-                    }
-                }
-                PassDraw::OutlineGroups => {
-                    for (index, instance) in self.instances.iter().enumerate() {
-                        if !self.is_visible(index) {
-                            continue;
-                        }
-                        let Some(mesh) = self.meshes.get(instance.mesh()) else {
-                            continue;
-                        };
-                        pass.set_bind_group(0, instance.bind_group(), &[]);
-                        mesh.bind(&mut pass);
-                        for (_, group) in mesh.outline_groups() {
-                            pass.set_pipeline(self.pipelines.get(PipelineKey {
-                                shading: ShadingModel::Outline(
-                                    mesh.material_backend(group.material_index),
-                                ),
-                                ..scene_pass.pipeline
-                            }));
-                            mesh.draw_group(&mut pass, group);
-                        }
-                    }
-                }
-                PassDraw::OpaqueGroups => {
-                    // surface 类 pass：管线按材质后端逐组选。
-                    pass.set_bind_group(2, self.shadow.bind_group(), &[]);
-                    for (index, instance) in self.instances.iter().enumerate() {
-                        if !self.is_visible(index) {
-                            continue;
-                        }
-                        let Some(mesh) = self.meshes.get(instance.mesh()) else {
-                            continue;
-                        };
-                        pass.set_bind_group(0, instance.bind_group(), &[]);
-                        mesh.bind(&mut pass);
-                        for (_, group) in mesh.opaque_groups() {
-                            pass.set_pipeline(self.pipelines.get(PipelineKey {
-                                shading: ShadingModel::Surface(
-                                    mesh.material_backend(group.material_index),
-                                ),
-                                cull: mesh.material_cull(group.material_index),
-                                ..scene_pass.pipeline
-                            }));
-                            mesh.draw_group(&mut pass, group);
-                        }
-                    }
-                }
-                PassDraw::TransparentGroupsOrdered => {
-                    // 顺序是全局的，所以按 (实例, 分组) 直接画，不按实例分组循环。
-                    pass.set_bind_group(2, self.shadow.bind_group(), &[]);
-                    for &(instance_index, group_index) in &transparent_draws {
-                        if !self.is_visible(instance_index) {
-                            continue;
-                        }
-                        let Some(instance) = self.instances.get(instance_index) else {
-                            continue;
-                        };
-                        let Some(mesh) = self.meshes.get(instance.mesh()) else {
-                            continue;
-                        };
-                        let Some(group) = mesh.group(group_index) else {
-                            continue;
-                        };
-                        pass.set_bind_group(0, instance.bind_group(), &[]);
-                        mesh.bind(&mut pass);
-                        pass.set_pipeline(self.pipelines.get(PipelineKey {
-                            shading: ShadingModel::Surface(
-                                mesh.material_backend(group.material_index),
-                            ),
-                            cull: mesh.material_cull(group.material_index),
-                            ..scene_pass.pipeline
-                        }));
-                        mesh.draw_group(&mut pass, group);
-                    }
-                }
+    /// 录制进执行器已开好的 render pass；附件 load/store 由帧图编译推导。
+    pub(super) fn record_depth_prepass(&self, pass: &mut wgpu::RenderPass, template: PipelineKey) {
+        for (index, instance) in self.instances.iter().enumerate() {
+            if !self.is_visible(index) {
+                continue;
             }
+            let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                continue;
+            };
+            pass.set_bind_group(0, instance.bind_group(), &[]);
+            mesh.bind(pass);
+            for (_, group) in mesh.opaque_groups() {
+                pass.set_pipeline(self.pipelines.get(PipelineKey {
+                    shading: ShadingModel::Depth(mesh.material_backend(group.material_index)),
+                    ..template
+                }));
+                mesh.draw_group(pass, group);
+            }
+        }
+    }
+
+    /// 描边壳：per-backend Outline 管线，cull Front，靠预通道深度做遮挡。
+    pub(super) fn record_outline(&self, pass: &mut wgpu::RenderPass, template: PipelineKey) {
+        for (index, instance) in self.instances.iter().enumerate() {
+            if !self.is_visible(index) {
+                continue;
+            }
+            let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                continue;
+            };
+            pass.set_bind_group(0, instance.bind_group(), &[]);
+            mesh.bind(pass);
+            for (_, group) in mesh.outline_groups() {
+                pass.set_pipeline(self.pipelines.get(PipelineKey {
+                    shading: ShadingModel::Outline(mesh.material_backend(group.material_index)),
+                    ..template
+                }));
+                mesh.draw_group(pass, group);
+            }
+        }
+    }
+
+    /// 不透明表面：绑阴影 group2，按材质后端 + 剔除方式逐组选 surface 管线。
+    pub(super) fn record_opaque(&self, pass: &mut wgpu::RenderPass, template: PipelineKey) {
+        pass.set_bind_group(2, self.shadow.bind_group(), &[]);
+        for (index, instance) in self.instances.iter().enumerate() {
+            if !self.is_visible(index) {
+                continue;
+            }
+            let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                continue;
+            };
+            pass.set_bind_group(0, instance.bind_group(), &[]);
+            mesh.bind(pass);
+            for (_, group) in mesh.opaque_groups() {
+                pass.set_pipeline(self.pipelines.get(PipelineKey {
+                    shading: ShadingModel::Surface(mesh.material_backend(group.material_index)),
+                    cull: mesh.material_cull(group.material_index),
+                    ..template
+                }));
+                mesh.draw_group(pass, group);
+            }
+        }
+    }
+
+    /// 透明表面：全局远到近排序逐组画，末尾叠 FPS（仍在 MSAA 解析前）。
+    pub(super) fn record_transparent(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        template: PipelineKey,
+        transparent_draws: &[(usize, usize)],
+    ) {
+        pass.set_bind_group(2, self.shadow.bind_group(), &[]);
+        for &(instance_index, group_index) in transparent_draws {
+            if !self.is_visible(instance_index) {
+                continue;
+            }
+            let Some(instance) = self.instances.get(instance_index) else {
+                continue;
+            };
+            let Some(mesh) = self.meshes.get(instance.mesh()) else {
+                continue;
+            };
+            let Some(group) = mesh.group(group_index) else {
+                continue;
+            };
+            pass.set_bind_group(0, instance.bind_group(), &[]);
+            mesh.bind(pass);
+            pass.set_pipeline(self.pipelines.get(PipelineKey {
+                shading: ShadingModel::Surface(mesh.material_backend(group.material_index)),
+                cull: mesh.material_cull(group.material_index),
+                ..template
+            }));
+            mesh.draw_group(pass, group);
         }
 
         if let Some(overlay) = &self.fps_overlay {
-            if let Err(error) = overlay.render(&mut pass) {
+            if let Err(error) = overlay.render(pass) {
                 log::warn!("{error:#}");
             }
         }

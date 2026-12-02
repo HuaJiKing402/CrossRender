@@ -66,11 +66,11 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     return output;
 }
 
+// 深度预通道：只做 alpha 测试剔除透明texel，不输出颜色（管线无颜色目标）。
 @fragment
-fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(input: VertexOutput) {
     let alpha = material.diffuse.a * textureSample(diffuse_texture, diffuse_sampler, input.uv).a;
     if (alpha < material.params.w) {
         discard;
     }
-    return vec4<f32>(1.0);
 }
