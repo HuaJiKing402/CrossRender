@@ -108,7 +108,7 @@ impl Renderer {
         }
     }
 
-    /// 透明表面：全局远到近排序逐组画，末尾叠 FPS（仍在 MSAA 解析前）。
+    /// 透明表面：全局远到近排序逐组画（MSAA 解析前）。
     pub(super) fn record_transparent(
         &self,
         pass: &mut wgpu::RenderPass,
@@ -137,12 +137,6 @@ impl Renderer {
                 ..template
             }));
             mesh.draw_group(pass, group);
-        }
-
-        if let Some(overlay) = &self.fps_overlay {
-            if let Err(error) = overlay.render(pass) {
-                log::warn!("{error:#}");
-            }
         }
     }
 

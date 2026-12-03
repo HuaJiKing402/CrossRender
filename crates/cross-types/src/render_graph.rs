@@ -264,12 +264,6 @@ pub struct Attachments {
     pub depth: Option<DepthAttachment>,
 }
 
-/// FPS 叠加类别（预留多种叠加）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FpsOverlayKind {
-    Fps,
-}
-
 /// 节点内的有序 draw 阶段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawStage {
@@ -279,7 +273,6 @@ pub enum DrawStage {
     SceneTransparent,
     ShadowCast,
     FullscreenTriangle,
-    Overlay(FpsOverlayKind),
     Custom(&'static str),
 }
 

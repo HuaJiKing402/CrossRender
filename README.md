@@ -148,8 +148,7 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 | `MODEL_PATH` | 模型路径（等价于第一个命令行参数） |
 | `VMD_PATH` | 动作路径（等价于第二个命令行参数） |
 | `MAX_FRAMES` | 渲染 N 帧后自动退出；旧名 `TRIANGLE_MAX_FRAMES` 仍兼容 |
-| `FONT_PATH` | FPS 叠加使用的 OpenType 字体 |
-| `CROSS_RENDER_FPS=0` | 关闭 FPS 叠加 |
+| `FONT_PATH` | egui 界面使用的 OpenType 字体 |
 | `CROSS_RENDER_CAPTURE` | 跑完 `MAX_FRAMES` 后把帧存成 PNG 到该路径 |
 | `CROSS_RENDER_GPU_TIME` | 跑完打印一次 GPU 帧耗时；驱动没有可用时钟时打印 `unavailable` |
 
@@ -194,7 +193,7 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
 
 模块职责、目录约定与「新代码该放哪儿」的规则见 [`docs/STRUCTURE.md`](docs/STRUCTURE.md)；本文只讲能力与验收。
 
-关键版本：`wgpu 30.0.2`、`winit 0.30.13`、`glyphon 0.12`（依赖 `cosmic-text 0.19`）、`glam 0.29`。
+关键版本：`wgpu 30.0.2`、`winit 0.30.13`、`glam 0.29`。
 
 ---
 
@@ -208,7 +207,6 @@ pwsh -File scripts/check.ps1 -UpdateGolden  # 改了内核着色后重生成基�
    - `outline`：`cull Front`，只测不写深度。跳过半透明材质。
    - `opaque`：有 prepass 时只测不写；没有 prepass 时自己写深度（`Less`）。
    - `transparent`：`ALPHA_BLENDING`，按上一步排好的 (实例, 分组) 顺序绘制。
-   - FPS 叠加：`glyphon`，在同一个 pass 末尾用 `depth Always` 绘制。
    每个实例绘制前换一次 group 0（它自己的 uniform 与骨骼）与顶点/索引绑定，材质分组仍按 group 1 逐段切换。
 3. **tonemap pass**：全屏三角形把 HDR 目标映射进 8 位 sRGB 的呈现目标——曝光 × 曲线（`None` / `Reinhard` / `ACES`），线性→sRGB 的编码交给目标格式。
 4. **blit pass**：全屏三角形把呈现目标搬到 surface，1:1 采样，视觉结果与直画表面一致。

@@ -167,14 +167,6 @@ pub(crate) fn create_scene(
         );
         (Some(ui), Some(diagnostics))
     } else {
-        if env::var("CROSS_RENDER_FPS").ok().as_deref() != Some("0") {
-            let enabled = renderer.enable_fps_overlay(font_path.as_deref());
-            if enabled {
-                println!("Overlay: FPS");
-            } else {
-                println!("Overlay: FPS disabled (no usable font)");
-            }
-        }
         (None, None)
     };
 

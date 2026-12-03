@@ -14,7 +14,6 @@ bytemuck.workspace = true
 glam.workspace = true
 gltf.workspace = true
 image.workspace = true
-glyphon.workspace = true
 
 [features]
 default = ["backend-vulkan"]

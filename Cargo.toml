@@ -34,7 +34,6 @@ glam = "0.29"
 gltf = "1"
 image = "0.25"
 encoding_rs = "0.8"
-glyphon = "=0.12.0"
 egui = { version = "=0.37.0", default-features = false, features = ["default_fonts"] }
 egui-wgpu = { version = "=0.37.0", default-features = false }
 egui-winit = { version = "=0.37.0", default-features = false, features = ["clipboard", "links"] }

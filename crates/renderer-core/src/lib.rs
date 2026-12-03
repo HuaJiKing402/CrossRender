@@ -3,7 +3,6 @@ pub mod backend;
 pub mod camera;
 pub mod capture;
 mod cull;
-mod fps;
 mod frame;
 pub mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
@@ -14,7 +13,6 @@ mod material;
 pub mod mmd;
 pub mod model;
 mod node;
-mod overlay;
 mod pass;
 mod pipeline;
 mod present;

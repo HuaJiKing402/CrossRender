@@ -17,7 +17,6 @@ use crate::{
     gpu::GpuContext,
     model::Mesh,
     node::{NodeId, NodeTree},
-    overlay::FpsOverlay,
     pass::{PassLayouts, PassSet, ScenePasses},
     pipeline::PipelineCache,
     present::PresentOverlay,
@@ -111,7 +110,6 @@ pub struct Renderer {
     blit_sampler: wgpu::Sampler,
     blit_pipeline: wgpu::RenderPipeline,
     blit_bind_group: wgpu::BindGroup,
-    fps_overlay: Option<FpsOverlay>,
     /// 设备支持时间戳查询时才有值。
     gpu_timer: Option<GpuTimer>,
     camera: OrbitCamera,
@@ -424,9 +422,6 @@ impl Renderer {
         }
         self.recreate_targets(size.0, size.1);
         self.camera.set_viewport(size.0, size.1);
-        if let Some(overlay) = &mut self.fps_overlay {
-            overlay.update(self.gpu.queue(), size, Instant::now());
-        }
     }
 
     /// 刷新本帧的逐帧状态：FPS 文本、各实例的动画姿态与每对象 uniforms。
@@ -437,20 +432,8 @@ impl Renderer {
         // 这一处就把子实例一起带上了。
         self.sync_instance_transforms();
 
-        let now = Instant::now();
         // 色调映射参数每帧写一次：16 字节，换来"改曝光不用重建绑定"。
         self.tonemap_pass.write(self.gpu.queue(), self.tonemap);
-        if let Some(overlay) = &mut self.fps_overlay {
-            overlay.tick(now);
-            overlay.update(
-                self.gpu.queue(),
-                (self.target.width, self.target.height),
-                now,
-            );
-            if let Err(error) = overlay.prepare(self.gpu.device(), self.gpu.queue()) {
-                log::warn!("{error:#}");
-            }
-        }
 
         let elapsed = self.start.elapsed().as_secs_f32();
         let eye = self.camera.eye();
@@ -677,26 +660,6 @@ impl Renderer {
 
     pub fn animation_loop(&self) -> LoopMode {
         self.animation_loop
-    }
-
-    /// 开启左上角 FPS 叠加；`font_path` 可指定 OpenType 字体文件。
-    /// 返回 false 表示没有可用字体，此时不绘制文字。
-    pub fn enable_fps_overlay(&mut self, font_path: Option<&Path>) -> bool {
-        let overlay = FpsOverlay::new(
-            self.gpu.device(),
-            self.gpu.queue(),
-            self.target.format,
-            (self.target.width, self.target.height),
-            self.target.samples,
-            font_path,
-        );
-        let enabled = overlay.enabled();
-        self.fps_overlay = Some(overlay);
-        enabled
-    }
-
-    pub fn fps(&self) -> Option<f32> {
-        self.fps_overlay.as_ref().and_then(FpsOverlay::fps)
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {

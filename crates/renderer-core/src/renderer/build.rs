@@ -322,7 +322,6 @@ impl Renderer {
             blit_sampler,
             blit_pipeline,
             blit_bind_group,
-            fps_overlay: None,
             gpu_timer,
             camera: {
                 let mut camera = OrbitCamera::default();
