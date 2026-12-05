@@ -34,7 +34,7 @@
 
 ## 着色器
 
-内核 `src/shaders/` 只保留通用着色器：`unlit.wgsl`（无光照）、`outline.wgsl`（inverted-hull 描边，通用 NPR）、`depth.wgsl`（深度预通道）、`blit.wgsl`（离屏到 surface）。MMD 的 `toon.wgsl` 随 `mmd` crate 提供。WGSL 是 wgpu 全后端保证的语言；不引入 GLSL/SPIR-V 预编译步骤。
+内核 `src/shaders/` 只保留通用着色器：`unlit.wgsl`（无光照）、`outline.wgsl`（inverted-hull 描边，通用 NPR）、`depth.wgsl`（深度预通道）、`blit.wgsl`（离屏到 surface）。
 
 ## 后端策略
 
@@ -43,6 +43,3 @@
 - Android：`Backends::VULKAN`。
 - Apple：`Backends::METAL`（原生 Metal，不需要 MoltenVK）。
 
-## 为什么不做自研 RHI
-
-同时维护 Vulkan/Metal/DX12 三套语义（descriptor、同步、render pass、shader 交叉编译）等同于重造 wgpu。本项目把精力放在内核抽象和平台脚手架上，而不是重复实现后端。

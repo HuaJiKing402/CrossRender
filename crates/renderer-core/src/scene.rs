@@ -38,7 +38,7 @@ pub struct Light {
     pub color: Vec3,
 }
 
-/// 旧版单灯语义下的照亮方向，和 `toon.wgsl` 里写死的那个一致，
+/// 旧版单灯语义下的照亮方向
 /// 单灯场景换成光源列表后画面不变。
 pub(crate) const LEGACY_LIGHT_DIRECTION: Vec3 = Vec3::new(0.4, 0.8, 1.0);
 
